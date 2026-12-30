@@ -21,16 +21,16 @@ function makeEnv() {
   fs.mkdirSync(data, { recursive: true })
   fs.writeFileSync(path.join(data, 'accounts.json'), JSON.stringify({ version: 1, accounts: [
     { id: 'owner', nickname: '主人', kind: 'owner' },
-    { id: 'alice', nickname: 'A老大', workspace: ws.alice, transport: { kind: 'dsh' }, sessionId: 's-a' },
-    { id: 'alice--dev', nickname: 'A开发', workspace: ws['alice-dev'], transport: { kind: 'dsh' }, sessionId: 's-dev' },
-    { id: 'dev--bob', nickname: 'DevBob', workspace: ws['dev-bob'], transport: { kind: 'dsh' }, sessionId: 's-devbob' },
-    { id: 'bob', nickname: 'B同学', workspace: ws.bob, transport: { kind: 'codex', target: 'primary' } },
+    { id: 'alice', nickname: 'A老大', workspace: ws.alice, transport: { kind: 'qwen', target: 'primary' } },
+    { id: 'alice--dev', nickname: 'A开发', workspace: ws['alice-dev'], transport: { kind: 'qwen', target: 'primary' } },
+    { id: 'dev--bob', nickname: 'DevBob', workspace: ws['dev-bob'], transport: { kind: 'qwen', target: 'primary' } },
+    { id: 'bob', nickname: 'B同学', workspace: ws.bob, transport: { kind: 'qwen', target: 'primary' } },
     { id: 'carol', nickname: 'C同学', workspace: ws.carol, transport: { kind: 'qwen', target: 'primary' } },
   ] }, null, 2))
   const dm = path.join(data, 'wechat', 'dm')
   const pairs = path.join(dm, 'pairs')
   fs.mkdirSync(pairs, { recursive: true })
-  const writeJsonl = (file, lines) => fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n')
+  const writeJsonl = (file, lines) => fs.writeFileSync(file, lines.map((l) => typeof l === 'string' ? l : JSON.stringify(l)).join('\n') + '\n')
   // 冲突文件：账号 alice--dev ↔ bob 与 alice ↔ dev--bob 都映射到 alice--dev--bob.jsonl
   writeJsonl(path.join(pairs, 'alice--dev--bob.jsonl'), [
     { seq: 1, from: 'alice--dev', to: 'bob', fromName: 'A开发', toName: 'B同学', text: 'SECRET_PAIR_ALPHA', at: T('10:00:00.000') },
@@ -39,6 +39,7 @@ function makeEnv() {
     { seq: 4, from: 'dev--bob', to: 'alice', fromName: 'DevBob', toName: 'A老大', text: 'VISIBLE_DELTA_ALICE', at: T('10:15:00.000') },
     { seq: 5, from: 'alice', fromName: 'A老大', text: 'SECRET_PAIR_MISSING_TO', at: T('10:20:00.000') },
     { seq: 6, from: 'alice', to: 'alice', text: 'SECRET_PAIR_SELF', at: T('10:21:00.000') },
+    { seq: 7, from: 'ghost', to: 'alice', text: 'SECRET_PAIR_GHOST', at: T('10:22:00.000') },
   ])
   writeJsonl(path.join(pairs, 'alice--bob.jsonl'), [
     { seq: 1, from: 'alice', to: 'bob', fromName: 'A老大', toName: 'B同学', text: 'VISIBLE_ZETA_ALICE_BOB', at: T('10:30:00.000') },
@@ -48,6 +49,20 @@ function makeEnv() {
     { seq: 2, from: 'alice', text: 'SECRET_DM_MISSING_TO', at: T('09:01:00.000') },
     { seq: 3, from: 'owner', to: 'bob', text: 'SECRET_DM_OTHER_TO', at: T('09:02:00.000') },
   ])
+  // 无关 pair 文件：一条有效消息 + 一行坏 JSON（诊断只应给主人）
+  writeJsonl(path.join(pairs, 'bob--carol.jsonl'), [
+    { seq: 1, from: 'bob', to: 'carol', fromName: 'B同学', toName: 'C同学', text: 'UNRELATED_BOB_CAROL', at: T('10:40:00.000') },
+    '{not-json',
+  ])
+  // 账号表之外的孤儿私聊文件（主人视角也不应展示）
+  writeJsonl(path.join(dm, 'retired.jsonl'), [
+    { seq: 1, from: 'retired', to: 'owner', text: 'SECRET_RETIRED_OWNER_DM', at: T('09:10:00.000') },
+    { seq: 2, from: 'owner', to: 'retired', text: 'OTHER_RETIRED_DM', at: T('09:11:00.000') },
+  ])
+  const collab = path.join(data, 'collab')
+  fs.mkdirSync(collab, { recursive: true })
+  fs.writeFileSync(path.join(collab, 'rooms.json'), JSON.stringify({ rooms: [] }))
+  fs.writeFileSync(path.join(collab, 'qwen.json'), JSON.stringify({ enabled: true, targets: { primary: { model: 'test' } } }))
   const dshHome = path.join(root, 'dsh-home')
   fs.mkdirSync(dshHome, { recursive: true })
   const env = { ...process.env, AGENTS_FRONT_DATA: data, AGENTS_FRONT_DSH_HOME: dshHome, NO_COLOR: '1' }
@@ -157,7 +172,15 @@ test('搜索按每行完整 from/to 过滤：非参与方搜不到；--with 只�
     assert.deepEqual(res.results.map((x) => x.text).sort(), ['SECRET_PAIR_ALPHA', 'SECRET_PAIR_BETA'])
     // 缺字段/自环/错误参与方绝不出现
     const all = JSON.stringify(search('owner', 'SECRET')) + JSON.stringify(search('owner', 'SECRET_DM'))
-    assert.doesNotMatch(all, /SECRET_PAIR_MISSING_TO|SECRET_PAIR_SELF|SECRET_DM_MISSING_TO|SECRET_DM_OTHER_TO/)
+    assert.doesNotMatch(all, /SECRET_PAIR_MISSING_TO|SECRET_PAIR_SELF|SECRET_DM_MISSING_TO|SECRET_DM_OTHER_TO|SECRET_PAIR_GHOST|SECRET_RETIRED_OWNER_DM/)
+    // 未知参与方（账号表没有 retired / ghost）任何视角搜不到；主人私聊文件 retire→owner 也在内
+    assert.equal(search('owner', 'SECRET_RETIRED').total, 0)
+    assert.equal(search('alice', 'SECRET_RETIRED').total, 0)
+    assert.equal(search('owner', 'SECRET_PAIR_GHOST').total, 0)
+    assert.equal(search('alice', 'SECRET_PAIR_GHOST').total, 0)
+    // 已知参与方的无关 pair 消息主人能搜到、普通成员搜不到
+    assert.equal(search('owner', 'UNRELATED_BOB_CAROL').total, 1)
+    assert.equal(search('alice', 'UNRELATED_BOB_CAROL').total, 0)
     // alice 的可见行；--with 只匹配真实参与方（不再按文件名拆）
     res = search('alice', 'VISIBLE')
     assert.deepEqual(res.results.map((x) => x.text).sort(), ['VISIBLE_DELTA_ALICE', 'VISIBLE_GAMMA_ALICE', 'VISIBLE_ZETA_ALICE_BOB'])
@@ -199,14 +222,15 @@ test('总览页 /api.json 的私聊只包含有效参与方记录；线程名和
     const resp = await fetch('http://127.0.0.1:' + srv.port + '/api.json')
     assert.equal(resp.status, 200)
     const api = await resp.json()
-    assert.equal(api.dmTotal, 6)
+    assert.equal(api.dmTotal, 7)
     const texts = api.dmRecent.map((x) => x.text)
-    for (const bad of ['SECRET_PAIR_MISSING_TO', 'SECRET_PAIR_SELF', 'SECRET_DM_MISSING_TO', 'SECRET_DM_OTHER_TO']) assert.ok(!texts.includes(bad), bad + ' must not be shown')
-    for (const x of api.dmRecent) assert.ok(['SECRET_PAIR_ALPHA', 'SECRET_PAIR_BETA', 'VISIBLE_GAMMA_ALICE', 'VISIBLE_DELTA_ALICE', 'VISIBLE_ZETA_ALICE_BOB', 'DM_OWNER_HELLO'].includes(x.text), x.text)
+    for (const bad of ['SECRET_PAIR_MISSING_TO', 'SECRET_PAIR_SELF', 'SECRET_DM_MISSING_TO', 'SECRET_DM_OTHER_TO', 'SECRET_PAIR_GHOST', 'SECRET_RETIRED_OWNER_DM', 'OTHER_RETIRED_DM']) assert.ok(!texts.includes(bad), bad + ' must not be shown')
+    for (const x of api.dmRecent) assert.ok(['SECRET_PAIR_ALPHA', 'SECRET_PAIR_BETA', 'VISIBLE_GAMMA_ALICE', 'VISIBLE_DELTA_ALICE', 'VISIBLE_ZETA_ALICE_BOB', 'DM_OWNER_HELLO', 'UNRELATED_BOB_CAROL'].includes(x.text), x.text)
     const byText = new Map(api.dmRecent.map((x) => [x.text, x]))
     assert.equal(byText.get('SECRET_PAIR_ALPHA').thread, 'A开发 ↔ B同学')
     assert.equal(byText.get('VISIBLE_GAMMA_ALICE').thread, 'A老大 ↔ DevBob')
     assert.equal(byText.get('DM_OWNER_HELLO').thread, 'A老大 ↔ 主人')
+    assert.equal(byText.get('UNRELATED_BOB_CAROL').thread, 'B同学 ↔ C同学')
     assert.equal(byText.get('SECRET_PAIR_ALPHA').threadKey, JSON.stringify(['alice--dev', 'bob']))
     assert.equal(byText.get('VISIBLE_GAMMA_ALICE').threadKey, JSON.stringify(['alice', 'dev--bob']))
   } finally {
@@ -219,4 +243,109 @@ test('总览页 /api.json 的私聊只包含有效参与方记录；线程名和
     })
     try { env.cleanup() } catch { }
   }
+})
+
+test('搜索诊断只给主人：普通成员（JSON/文本/--with）不泄露无关 pair 文件名、路径或坏行数', () => {
+  const env = makeEnv()
+  try {
+    const q = 'zzz_no_such_keyword'
+    for (const extra of [[], ['--with', 'dev--bob']]) {
+      // JSON 输出：warnings 为空，不带文件名/坏行数
+      let r = env.run(['search', q, '--as', 'alice', '--json', ...extra])
+      assert.equal(r.code, 0, r.out)
+      assert.ok(r.json, r.out)
+      assert.deepEqual(r.json.warnings, [])
+      assert.ok(!r.out.includes('bob--carol'), 'JSON leaked filename: ' + r.out.slice(0, 500))
+      assert.ok(!/解析失败/.test(r.out))
+      // 文本输出：stderr 不出现诊断
+      r = env.run(['search', q, '--as', 'alice', ...extra])
+      assert.equal(r.code, 0, r.out)
+      assert.equal(r.stderr.trim(), '')
+      assert.ok(!r.out.includes('bob--carol'))
+      assert.ok(!/解析失败/.test(r.out))
+    }
+    // 参与者本人（非主人）也不显示无法判定归属的诊断
+    let rb = env.run(['search', q, '--as', 'bob', '--json'])
+    assert.equal(rb.code, 0, rb.out)
+    assert.ok(rb.json, rb.out)
+    assert.deepEqual(rb.json.warnings, [])
+    assert.ok(!rb.out.includes('bob--carol'))
+    // 主人可以看到诊断（文件名 + 坏行数）
+    const ro = env.run(['search', q, '--as', 'owner', '--json'])
+    assert.equal(ro.code, 0, ro.out)
+    assert.ok(ro.json, ro.out)
+    assert.ok(ro.json.warnings.some((w) => w.includes('bob--carol.jsonl')), JSON.stringify(ro.json.warnings))
+  } finally { env.cleanup() }
+})
+
+const dmReadsPath = (env) => path.join(env.data, 'wechat', 'dm-reads.json')
+const writeReads = (env, obj) => fs.writeFileSync(dmReadsPath(env), JSON.stringify(obj))
+const readReads = (env) => JSON.parse(fs.readFileSync(dmReadsPath(env), 'utf8'))
+const seqOfText = (env, text) => {
+  for (const line of fs.readFileSync(path.join(env.pairs, 'alice--dev--bob.jsonl'), 'utf8').split('\n')) {
+    if (!line.trim()) continue
+    const j = JSON.parse(line)
+    if (j.text === text) return j.seq
+  }
+  return null
+}
+const dmTo = (env, from, to, text) => {
+  const r = env.run(['dm-to', to, text, '--as', from])
+  assert.equal(r.code, 0, r.out)
+  return r
+}
+
+test('游标升级兼容：旧高游标打开后降回本对最大；双向新消息按新 seq 计未读', () => {
+  const env = makeEnv()
+  try {
+    // 旧版遗留高游标（被同文件其他 pair 顶高）：alice 看 dev--bob=9、dev--bob 看 alice=5
+    writeReads(env, { alice: { 'dev--bob': 9 }, 'dev--bob': { alice: 5 } })
+    // 新版打开 alice↔dev--bob：游标从 9 降到本对真实最大 seq 4（旧版 >= max 不降，会一直是 9）
+    let r = env.run(['dm', 'dev--bob', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.match(r.out, /VISIBLE_GAMMA_ALICE/)
+    assert.match(r.out, /VISIBLE_DELTA_ALICE/)
+    assert.doesNotMatch(r.out, /SECRET_/)
+    let reads = readReads(env)
+    assert.equal(reads.alice['dev--bob'], 4)
+    // 另一侧还没打开，旧高游标保留
+    assert.equal(reads['dev--bob'].alice, 5)
+
+    // dev--bob → alice：新 seq 必须高过本对历史最大 4 和双方游标（4/5）→ seq 6
+    dmTo(env, 'dev--bob', 'alice', 'UPGRADE_NEW_FROM_DEVBOB')
+    assert.equal(seqOfText(env, 'UPGRADE_NEW_FROM_DEVBOB'), 6)
+    let st = statusOf(env, 'alice')
+    assert.match(st, /DevBob ×1/)
+    assert.doesNotMatch(st, /DevBob ×[2-9]/)
+
+    // alice → dev--bob：seq 7；dev--bob 没打开过线程也应看到 A老大 ×1（旧游标 5 < 7）
+    dmTo(env, 'alice', 'dev--bob', 'UPGRADE_NEW_FROM_ALICE')
+    assert.equal(seqOfText(env, 'UPGRADE_NEW_FROM_ALICE'), 7)
+    st = statusOf(env, 'dev--bob')
+    assert.match(st, /A老大 ×1/)
+    assert.doesNotMatch(st, /A老大 ×[2-9]/)
+  } finally { env.cleanup() }
+})
+
+test('游标升级兼容：不先打开线程，旧高游标下双向新消息仍提示未读', () => {
+  const env = makeEnv()
+  try {
+    writeReads(env, { alice: { 'dev--bob': 9 }, 'dev--bob': { alice: 5 } })
+    // 升级后没有打开过 dm：新 seq 必须同时高过双方旧游标（9、5）和本对历史最大 4
+    dmTo(env, 'dev--bob', 'alice', 'UPGRADE_CLOSED_FROM_DEVBOB')
+    assert.equal(seqOfText(env, 'UPGRADE_CLOSED_FROM_DEVBOB'), 10)
+    let st = statusOf(env, 'alice')
+    assert.match(st, /DevBob ×1/)
+    assert.doesNotMatch(st, /DevBob ×[2-9]/)
+    // 反向：alice → dev--bob，seq 11 > dev--bob 旧游标 5
+    dmTo(env, 'alice', 'dev--bob', 'UPGRADE_CLOSED_FROM_ALICE')
+    assert.equal(seqOfText(env, 'UPGRADE_CLOSED_FROM_ALICE'), 11)
+    st = statusOf(env, 'dev--bob')
+    assert.match(st, /A老大 ×1/)
+    assert.doesNotMatch(st, /A老大 ×[2-9]/)
+    // status 只读，不改写旧游标（只有打开 dm 才归一）
+    const reads = readReads(env)
+    assert.equal(reads.alice['dev--bob'], 9)
+    assert.equal(reads['dev--bob'].alice, 5)
+  } finally { env.cleanup() }
 })

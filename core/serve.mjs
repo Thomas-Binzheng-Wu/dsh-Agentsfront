@@ -54,10 +54,12 @@ export async function collectOverview(accounts) {
     try { files = fs.readdirSync(DM_DIR).filter((f) => f.endsWith('.jsonl')); } catch { }
     for (const f of files) {
       const id = f.slice(0, -6);
+      if (!byId.has(id)) continue; // 账号表之外的私聊文件（历史/孤儿）不在总览展示
       const r = readJsonl(path.join(DM_DIR, f)); if (r.error) out.errors.push(r.error);
       const thread = nameOf(id) + ' ↔ 主人';
       for (const m of r.items) {
         if (!dmTextRecordFor(m, id, 'owner')) continue;
+        if (!byId.has(m.from) || !byId.has(m.to)) continue;
         items.push({ at: m.at || '', thread, threadKey: id, seq: m.seq, fromName: m.from === 'owner' ? '主人' : (m.fromName || nameOf(m.from)), toName: m.to === 'owner' ? '主人' : (m.toName || nameOf(m.to)), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
       }
     }

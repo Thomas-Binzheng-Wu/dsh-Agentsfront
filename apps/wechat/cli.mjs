@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dmUnreadList, markDmRead } from './unread.mjs';
+import { dmUnreadList, markDmRead, dmReadCursor } from './unread.mjs';
 import { sendWeixinImages, pinWeixinTarget, weixinTargetPinPath } from './weixin-send.mjs';
 import { readQuietConfig, writeQuietConfig, inQuietWindow, queueQuietMessage, parseHM, fmtHM, readQuietQueue, quietConfigPath, quietQueuePath, flushQuietQueue, quietFlushState, ackQuietPending, clearQuietQuotaState } from './quiet.mjs';
 import {
@@ -271,6 +271,13 @@ function readPair(aId, bId) {
   return { file, msgs };
 }
 
+// 新消息的 seq 要同时高过：本对历史最大 seq，以及双方各自的已读游标（旧版游标可能被同名文件里的其他 pair 顶高；
+// 这样升级后没先打开线程，新来的消息也会高于旧游标、能正常算未读）。
+function nextDmSeq(aId, bId, msgs) {
+  const ownMax = msgs.reduce((m, x) => Math.max(m, Number(x.seq) || 0), 0);
+  return Math.max(ownMax, dmReadCursor(aId, bId), dmReadCursor(bId, aId)) + 1;
+}
+
 function showThread(account, limit) {
   const { file, msgs } = readDm(account.id);
   if (!msgs.length) {
@@ -485,7 +492,7 @@ async function cmdToOwner(accounts, bridge, flags, pos) {
   const images = resolveImages(flags.images);
   const at = new Date().toISOString();
   const { file: dmFile, msgs } = readDm(sender.id);
-  const seq = msgs.length ? (Number(msgs[msgs.length - 1].seq) || 0) + 1 : 1;
+  const seq = nextDmSeq(sender.id, 'owner', msgs);
   const record = { seq, from: sender.id, fromName: sender.nickname, to: 'owner', text, at };
   if (images.length) record.images = images;
   const quietCfg = readQuietConfig();
@@ -582,7 +589,7 @@ async function cmdOwnerTo(accounts, flags, pos) {
   const suffix = '（回主人：node "' + CLI + '" to-owner --as ' + target.id + ' "<你的回复>"。这是主人从微信发来的私聊，不是群聊——不要用 collab.mjs say；外面/下面那段群聊说明对这条不适用。）';
   const at = new Date().toISOString();
   const { file: dmFile, msgs } = readDm(target.id);
-  const seq = msgs.length ? (Number(msgs[msgs.length - 1].seq) || 0) + 1 : 1;
+  const seq = nextDmSeq('owner', target.id, msgs);
   const buildInboxText = (paths, fpaths) => {
     let outText = '@' + target.nickname + ' 【主人私聊 · 主人】' + text;
     if (paths.length) outText += '\n【图片附件 · 主人发来（用读图工具查看）】\n' + paths.join('\n');
@@ -666,7 +673,7 @@ async function cmdDmTo(accounts, flags, pos) {
   const roomId = OWNER_TO_ROOM_PREFIX + target.id;
   const file = pairFile(sender.id, target.id);
   const { msgs } = readPair(sender.id, target.id);
-  const seq = msgs.length ? (Number(msgs[msgs.length - 1].seq) || 0) + 1 : 1;
+  const seq = nextDmSeq(sender.id, target.id, msgs);
   const at = new Date().toISOString();
   const record = { seq, from: sender.id, fromName: sender.nickname, to: target.id, toName: target.nickname, text, at };
   const hint = '（这是 ' + sender.nickname + ' 发给你的私聊，不是主人、也不是群聊；外层「群聊 · 私聊」是 dsh-collab 的投递壳。回 ' + sender.nickname + '：node "' + CLI + '" dm-to ' + sender.nickname + ' --as ' + target.id + ' "<你的回复>"；不要用 collab.mjs say，那是群聊。）';

@@ -102,13 +102,15 @@ export function searchAll(accounts, caller, opts = {}) {
     try { dmFiles = fs.readdirSync(DM_DIR).filter((f) => f.endsWith('.jsonl')); } catch { }
     for (const f of dmFiles) {
       const id = f.slice(0, -6);
+      if (!byId.has(id)) continue; // 账号表之外的孤儿/历史私聊文件不展示
       if (!owner && callerId !== id) continue;
       if (withId && withId !== id && withId !== 'owner') continue;
       const { items, error } = readJsonlFile(path.join(DM_DIR, f));
-      if (error) warnings.push(error);
+      if (error && owner) warnings.push(error); // 私聊文件解析诊断只给主人，普通成员不暴露文件名/坏行数
       const thread = nameOf(id) + ' ↔ 主人';
       for (const m of items) {
         if (!dmTextRecordFor(m, id, 'owner') || !matches(m.text, toks) || !inTime(m.at)) continue;
+        if (!byId.has(m.from) || !byId.has(m.to)) continue;
         results.push({ source: 'dm', kind: 'dm', thread, threadKey: id, seq: m.seq, at: m.at || '', from: m.from || null, to: m.to || null, fromName: m.from === 'owner' ? '主人' : nameOf(m.from, m.fromName), toName: m.to === 'owner' ? '主人' : nameOf(m.to, m.toName), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
       }
     }
@@ -116,7 +118,7 @@ export function searchAll(accounts, caller, opts = {}) {
     try { pairFiles = fs.readdirSync(PAIRS_DIR).filter((f) => f.endsWith('.jsonl')); } catch { }
     for (const f of pairFiles) {
       const { items, error } = readJsonlFile(path.join(PAIRS_DIR, f));
-      if (error) warnings.push(error);
+      if (error && owner) warnings.push(error); // 无法判定归属的 pair 诊断仅给主人
       for (const m of items) {
         const p = dmPairOf(m);
         if (!p || typeof m.text !== 'string') continue;

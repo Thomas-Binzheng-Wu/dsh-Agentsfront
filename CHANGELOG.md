@@ -11,7 +11,8 @@
 - 复核修复（白龙复核不通过后）：共同群/发言人只按强标识（唯一 sessionId、kind+target，再唯一工作区）解析，别名歧义不授权，换账号顺序结果一致；投递回执改为白名单结果码 + 固定说明，`unknown`/`in-flight` 保留为状态未知、`already-delivered` 标为已分发跳过，不回传原始 reason/error；备注/签名拒绝 U+2028/U+2029；`state.json` 校验版本与记录结构，坏数据拒写保原件；README/help 说明 `--as` 只是本机可信视角选择（无独立身份认证），`serve`/`/api.json` 是本机主人视角。
 - 复核修复（第二轮）：桥成员只认唯一 kind+target（不按工作区回落，显式目标不符不授权）；session 成员只在 DSH 候选账号中解析（含默认 DSH），不因同目录跨桥匹配；私聊时间改为一次扫描、按每行完整 from/to 账号 id 聚合给双方（不按文件名 `--` 拆账号），缺参与方/自环/未知参与方/坏时间不归属；未映射到账号的群成员名字也保留在别名表参与歧义判断；`state.json` 旧存的 note/signature 同样做单行、非空白、限长校验（不合规即读取报错、拒写保原件）。
 - 既有风险修复（白龙第三轮复核时另行指出）：私聊记录统一按每行完整 from/to 账号 id 双向匹配（新增 `core/dm-records.mjs`），`dm` 展示、未读、已读游标、`search`、总览 `dmRecent` 不再按 pair 文件名 `--` 拆分归属——账号 id 含 `--` 时不同账号组合共用 `<a>--<b>.jsonl` 文件不再正文串读/未读误计/游标被顶掉/搜索误授权；缺字段、自环、未知参与方的行不展示、不计数。
-- 测试：新增 `test/presence.test.mjs` 13 项（自报/TTL/过期、签名独立持久化、单行/限长/emoji、权限与通信信号、status 不变、并发锁、群成员强标识与换序/歧义、桥/DSH 跨桥跨 target 边界与正例、私聊按完整 from/to 聚合与坏行、同名未绑定成员歧义、回执白名单与未知/跳过、state 坏数据（含旧存多行/空白/超长/行分隔符）拒写保原件、网页安全显示）；新增 `test/wechat-pair.test.mjs` 3 项（碰撞 pair 文件下 dm 展示/未读/已读游标；搜索与 --with；总览 dmRecent/线程名）；全量 41 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 3）。
+- 私聊补丁复核修复：搜索中私聊文件解析诊断只给主人（普通成员无论 JSON/文本/--with 都不输出无关 pair 文件名、路径、坏行数）；升级兼容旧高已读游标（新消息 seq 同时高过本对历史最大和双方旧游标；`markDmRead` 把旧高游标降回本对真实最大；升级后未打开线程也正常提示未读）；主人私聊与总览也过滤账号表之外的未知参与方（含 `retired.jsonl` 这类孤儿文件）。
+- 测试：新增 `test/presence.test.mjs` 13 项（自报/TTL/过期、签名独立持久化、单行/限长/emoji、权限与通信信号、status 不变、并发锁、群成员强标识与换序/歧义、桥/DSH 跨桥跨 target 边界与正例、私聊按完整 from/to 聚合与坏行、同名未绑定成员歧义、回执白名单与未知/跳过、state 坏数据（含旧存多行/空白/超长/行分隔符）拒写保原件、网页安全显示）；新增 `test/wechat-pair.test.mjs` 6 项（碰撞 pair 文件下 dm 展示/未读/已读游标；搜索与 --with 及未知参与方过滤；总览 dmRecent/线程名与孤儿文件过滤；诊断只给主人（JSON/文本/--with）；旧高游标读后归一与双向新消息未读；不打开线程时旧游标下双向新消息未读）；全量 44 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 6）。
 
 ## v0.1.3 — 2026-12-30
 

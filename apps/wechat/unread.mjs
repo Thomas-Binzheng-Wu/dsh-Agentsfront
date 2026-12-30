@@ -42,24 +42,29 @@ export function dmThreadFile(meId, peerId) {
   return path.join(PAIRS_DIR, key + '.jsonl');
 }
 
+// 读取某个方向（meId 看 peerId）的已读游标；没有记录为 0。
+export function dmReadCursor(meId, peerId) {
+  return Number(((readJson(DM_READS, {})[meId]) || {})[peerId] || 0);
+}
+
 // 收到的（不是自己发的）且在游标之后的消息数。
 export function dmUnread(meId, peerId) {
   const msgs = readJsonl(dmThreadFile(meId, peerId)).filter((m) => dmTextRecordFor(m, meId, peerId));
   if (!msgs.length) return 0;
-  const seen = Number(((readJson(DM_READS, {})[meId]) || {})[peerId] || 0);
+  const seen = dmReadCursor(meId, peerId);
   let n = 0;
   for (const m of msgs) if (m && m.from !== meId && Number(m.seq) > seen) n++;
   return n;
 }
 
-// 看完某个私聊后调：游标推进到该线程最后一条。
+// 看完某个私聊后调：游标设为本对真实最大 seq（旧版可能被同名文件里其他 pair 顶高，这里会把它降回本对最大）。
 export function markDmRead(meId, peerId) {
   const msgs = readJsonl(dmThreadFile(meId, peerId)).filter((m) => dmTextRecordFor(m, meId, peerId));
   if (!msgs.length) return;
   const max = Math.max(...msgs.map((m) => Number(m.seq) || 0));
   const reads = readJson(DM_READS, {});
   const mine = reads[meId] || {};
-  if (!(Number(mine[peerId] || 0) >= max)) {
+  if (Number(mine[peerId] || 0) !== max) {
     reads[meId] = { ...mine, [peerId]: max };
     writeJsonAtomic(DM_READS, reads);
   }
