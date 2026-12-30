@@ -10,7 +10,7 @@ import { collectUnread } from './core/unread.mjs';
 import { listApps, findApp, defaultApp } from './core/apps.mjs';
 import { searchAll, localTime as searchLocalTime } from './core/search.mjs';
 import { runServe } from './core/serve.mjs';
-import { presenceMembers, isPresenceMember, parseTtlMs, setMemberStatus, clearMemberStatus, setMemberSignature, clearMemberSignature, buildPresenceReport, formatPresenceReport, STATUS_LABELS, NOTE_MAX, SIGNATURE_MAX } from './core/presence.mjs';
+import { presenceMembers, isPresenceMember, parseTtlMs, setMemberStatus, clearMemberStatus, setMemberSignature, clearMemberSignature, buildPresenceReport, formatPresenceReport, STATUS_LABELS, NOTE_MAX, SIGNATURE_MAX, startWorkLease, heartbeatWorkLease, endWorkLease, WORK_DEFAULT_TTL_MS } from './core/presence.mjs';
 
 function fail(msg) { console.error(String(msg)); process.exit(1); }
 
@@ -248,7 +248,7 @@ function cmdSearch(accounts, args) {
 
 function printPresenceHelp() {
   console.log([
-    '成员状态 presence —— 公开自报 + 个性签名 + 按权限的通信信号（不推断在线/离线，不叫醒、不增未读）。',
+    '成员状态 presence —— 公开自报 + 个性签名 + 按权限的通信信号 + 工作钩子（不推断在线/离线，不叫醒、不增未读）。',
     '',
     '用法：',
     '  presence                                  看自己（主人默认看全部成员；等同 presence show）',
@@ -257,11 +257,16 @@ function printPresenceHelp() {
     '  presence clear [--as 账号]                只清自报状态（签名不变）',
     '  presence signature set "<签名>" [--as 账号]',
     '  presence signature clear [--as 账号]',
+    '  presence hook start [--label "标签"] [--ttl 30m] [--as 账号]',
+    '  presence hook heartbeat <lease> [--ttl 30m] [--as 账号]',
+    '  presence hook end <lease> [--as 账号]',
     '',
     '说明：',
     '  - 状态：busy 忙碌 / free 空闲 / away 暂离 / waiting 等待确认；未设置、过期或清除 = unknown（未知）。',
     '  - --ttl 默认 2h，最长 24h（单位 s|m|h|d，如 30m / 2h / 1d）；过期在读取时判断。',
     '  - 备注（≤' + NOTE_MAX + ' 字）和签名（≤' + SIGNATURE_MAX + ' 字）公开、单行；签名独立长期保存，不受状态更新/过期/clear 影响。',
+    '  - 工作钩子（运行状态，与自报分开，不改自报/签名）：start 创建 lease（默认 30m、最长 24h；返回 lease id），heartbeat 续期，end 只释放自己的 lease；同账号可并发多个 lease，最后一个结束才回到 idle；过期未续 = unknown（不显示空闲）。',
+    '  - 收件人处于 working 时，dsh-collab 不把新消息送进对话/不叫醒，暂存在总览页（主人视角直接可见）；回到 idle 或租约过期后只把最早 1 条送进对话，其余继续暂存，等下一次 working→idle。',
     '  - 通信信号与自报分开、注明来源与时间：共同可见群最近发言（普通成员可见）；私聊最近消息时间与最近投递回执（仅本人/主人可见）；始终不输出通信正文。',
     '  - 普通成员看别人只有：公开自报、签名、共同可见群最近发言；看不到别人的私聊时间或投递详情。',
     '  - 通信回执只显示固定结果（已投递 / 状态未知 / 已分发跳过 / 投递失败）；不回传原始 reason/error。',
@@ -271,7 +276,7 @@ function printPresenceHelp() {
 }
 
 function cmdPresence(accounts, args) {
-  const flags = { as: null, json: false, note: undefined, ttl: undefined, all: false, help: false };
+  const flags = { as: null, json: false, note: undefined, ttl: undefined, label: undefined, token: undefined, all: false, help: false };
   const pos = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -284,6 +289,10 @@ function cmdPresence(accounts, args) {
     else if (a.startsWith('--note=')) flags.note = a.slice(7);
     else if (a === '--ttl') flags.ttl = need();
     else if (a.startsWith('--ttl=')) flags.ttl = a.slice(6);
+    else if (a === '--label') flags.label = need();
+    else if (a.startsWith('--label=')) flags.label = a.slice(8);
+    else if (a === '--token') flags.token = need();
+    else if (a.startsWith('--token=')) flags.token = a.slice(8);
     else if (a === '--help' || a === '-h') flags.help = true;
     else if (a.startsWith('--')) fail('presence 不认识的参数：' + a + '（用 presence help 看用法）');
     else pos.push(a);
@@ -292,6 +301,7 @@ function cmdPresence(accounts, args) {
   const caller = resolveWho(accounts, { as: flags.as });
   if (caller.kind === 'bridge') fail('微信机器人不参与成员状态。');
   const sub = pos[0] || 'show';
+  if (sub !== 'hook' && (flags.label !== undefined || flags.token !== undefined)) fail('只有 presence hook 子命令接受 --label / --token。');
   const members = presenceMembers(accounts);
   const memberOrFail = (a) => { if (!isPresenceMember(a)) fail((a.nickname || a.id) + ' 不是成员账号（owner / 微信机器人不参与成员状态）。'); return a; };
   const callerMember = () => { if (!isPresenceMember(caller)) fail((caller.nickname || caller.id) + ' 不是成员账号，不能设置成员状态/签名；主人可查看成员：presence show --as owner 或 presence show --all --as owner。'); return caller; };
@@ -300,6 +310,19 @@ function cmdPresence(accounts, args) {
     if (flags.json) { console.log(JSON.stringify({ ok: true, action, member }, null, 2)); return; }
     console.log(message);
     console.log(formatPresenceReport({ caller: caller.id, view: caller.kind === 'owner' ? 'owner' : 'member', generatedAt: new Date().toISOString(), members: [member] }));
+  };
+  const emitHook = (action, me, payload, message) => {
+    const full = { ok: true, action, account: { id: me.id, nickname: me.nickname || me.id }, ...payload };
+    if (flags.json) { console.log(JSON.stringify(full, null, 2)); return; }
+    console.log(message);
+    console.log('  账号：' + (me.nickname || me.id) + '（' + me.id + '）');
+    if (full.lease) {
+      console.log('  lease：' + full.lease.id);
+      if (full.lease.label) console.log('  标签：' + full.lease.label);
+      console.log('  开始：' + full.lease.startedAt + ' · 到期：' + full.lease.expiresAt);
+    } else if (full.ended) console.log('  lease：' + full.ended);
+    const rt = full.runtime || {};
+    console.log('  运行：' + rt.state + (rt.source ? '（来源：' + rt.source + '）' : '') + (rt.active ? ' · 活动 lease ' + rt.active : ''));
   };
   if (sub === 'show') {
     if (flags.note !== undefined || flags.ttl !== undefined) fail('show 不接受 --note / --ttl。');
@@ -358,6 +381,40 @@ function cmdPresence(accounts, args) {
       return;
     }
     fail('用法：presence signature set "<签名>" | presence signature clear');
+  }
+  if (sub === 'hook') {
+    if (flags.all || flags.note !== undefined) fail('hook 不接受 --all / --note。');
+    const action = pos[1] || '';
+    const tokenArg = pos[2] || flags.token || null;
+    if (action === 'start') {
+      if (pos.length > 2) fail('用法：presence hook start [--label "标签"] [--ttl 30m]');
+      if (flags.token) fail('hook start 不接受 --token；lease 会由 start 返回。');
+      const me = callerMember();
+      const ttlArg = flags.ttl === undefined || flags.ttl === '' ? '30m' : flags.ttl;
+      const ttlMs = parseTtlMs(ttlArg);
+      const res = startWorkLease(me, { label: flags.label, ttlMs });
+      emitHook('hook.start', me, res, '✔ 工作钩子已开始（自报状态不变；TTL ' + Math.round(ttlMs / 60000) + ' 分钟）');
+      return;
+    }
+    if (action === 'heartbeat') {
+      if (pos.length > 3) fail('用法：presence hook heartbeat <lease> [--ttl 30m]');
+      if (!tokenArg) fail('缺少 lease：presence hook heartbeat <lease> [--ttl 30m]');
+      const me = callerMember();
+      const ttlMs = flags.ttl === undefined || flags.ttl === '' ? undefined : parseTtlMs(flags.ttl);
+      const res = heartbeatWorkLease(me.id, tokenArg, { ttlMs });
+      emitHook('hook.heartbeat', me, res, '✔ 工作钩子已续期');
+      return;
+    }
+    if (action === 'end') {
+      if (pos.length > 3) fail('用法：presence hook end <lease>');
+      if (flags.ttl !== undefined || flags.label !== undefined) fail('hook end 不接受 --ttl / --label。');
+      if (!tokenArg) fail('缺少 lease：presence hook end <lease>');
+      const me = callerMember();
+      const res = endWorkLease(me.id, tokenArg);
+      emitHook('hook.end', me, res, res.idle ? '✔ 工作钩子已结束（运行回到空闲；自报状态不变）' : '✔ 工作钩子已结束（还有 ' + res.runtime.active + ' 个工作 lease 在进行）');
+      return;
+    }
+    fail('用法：presence hook start [--label "标签"] [--ttl 30m] | heartbeat <lease> [--ttl 30m] | end <lease>');
   }
   fail('不认识的 presence 子命令：' + sub + '（用 presence help 看用法）');
 }

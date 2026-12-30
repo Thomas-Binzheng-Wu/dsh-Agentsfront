@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布
+
+- 工作钩子（运行时工作状态，与自报/签名分开）：新增 `agent presence hook start|heartbeat|end` —— lease id/token；默认 30m、最长 24h；同账号并发 lease 计数，最后一个结束才回 idle；过期读取时变 unknown（不显示空闲）；不改自报 `status` / 签名。状态文件 `work-state.json`（dsh-collab 目录；含 id/session/bridge/workspace 身份 keys），由 AgentsFront 写、dsh-collab 只读；坏数据拒写保原件。presence JSON/CLI/总览展示独立的 `runtime` 层（source: hook；label 仅本人/主人可见）。
+- 总览页新增「工作中暂存」区块：读取 dsh-collab 的 `held.json`（收件人 working 时消息直接显示、不叫醒；空闲/过期后只放最早一条）；`/api.json` 增加 `held` / `heldTotal` / `heldError` 与成员 `runtime`（主人视角、所有用户文本 HTML 转义、只读不改文件）。
+- 投递回执白名单新增 `held`：outcome/code=held，固定说明「已暂存（收件人工作中，空闲后送进对话）」，不回传原始 `error`；`finishDelivery` 看到最新回执为 held 时提示已暂存（不叫醒）。
+- 测试：新增 `test/work-hold.test.mjs` 3 项（hook lease/token/并发/心跳/TTL 过期/不改自报签名/坏 work-state 拒写；总览 held 区块与 API、转义、只读；held 回执白名单）；全量 49 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 3）。
+
 ## v0.2.0 — 2026-12-30
 
 - 成员状态（presence）：新增 `agent presence` 核心命令 —— `show [账号] [--all] [--json]` / `set <busy|free|away|waiting> [--note "…"] [--ttl 2h]` / `clear` / `signature set|clear`；数据 `data/presence/state.json`（core 锁 + 原子写；`AGENTS_FRONT_DATA` 隔离）。

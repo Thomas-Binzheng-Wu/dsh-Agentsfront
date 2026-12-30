@@ -6,7 +6,7 @@ import path from 'node:path';
 import { WECHAT_DATA } from './paths.mjs';
 import { collectUnread } from './unread.mjs';
 import { readNotes, clockHealth } from '../apps/memo/lib.mjs';
-import { collectOverviewPresence, STATUS_LABELS, SOURCE_GROUP, SOURCE_DM, SOURCE_RECEIPTS } from './presence.mjs';
+import { collectOverviewPresence, collectOverviewHeld, STATUS_LABELS, SOURCE_GROUP, SOURCE_DM, SOURCE_RECEIPTS } from './presence.mjs';
 import { dmPairOf, dmTextRecordFor, dmThreadKey } from './dm-records.mjs';
 
 const DM_DIR = path.join(WECHAT_DATA, 'dm');
@@ -40,7 +40,7 @@ function clockBrief() {
 }
 
 export async function collectOverview(accounts) {
-  const out = { generatedAt: new Date().toISOString(), unread: [], presence: [], dmRecent: [], dmTotal: 0, moments: [], notes: [], clock: null, errors: [] };
+  const out = { generatedAt: new Date().toISOString(), unread: [], presence: [], held: [], heldTotal: 0, heldError: null, dmRecent: [], dmTotal: 0, moments: [], notes: [], clock: null, errors: [] };
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const nameOf = (id) => { if (id === 'owner') return '主人'; const a = byId.get(id); return a ? (a.nickname || id) : (id || ''); };
   for (const a of accounts) {
@@ -112,6 +112,12 @@ export async function collectOverview(accounts) {
   } catch (e) { out.errors.push('备忘录：' + (e && e.message ? e.message : e)); }
   out.clock = clockBrief();
   try { out.presence = collectOverviewPresence(accounts); } catch (e) { out.errors.push('成员状态：' + (e && e.message ? e.message : e)); }
+  try {
+    const h = collectOverviewHeld(accounts);
+    out.held = h.items;
+    out.heldTotal = h.total;
+    if (h.error) out.heldError = h.error;
+  } catch (e) { out.heldError = '暂存消息：' + (e && e.message ? e.message : e); }
   return out;
 }
 
@@ -173,7 +179,7 @@ function renderHtml(d) {
   out.push('<section><h2>成员状态 <span class="small">（公开自报 + 签名 + 通信信号；未知 ≠ 离线；不推断在线/离线）</span></h2>');
   if (!d.presence || !d.presence.length) out.push('<div class="small">（没有成员账号）</div>');
   else {
-    out.push('<table><thead><tr><th>成员</th><th>自报</th><th>签名</th><th>通信（来源 + 时间）</th></tr></thead><tbody>');
+    out.push('<table><thead><tr><th>成员</th><th>自报</th><th>运行（钩子）</th><th>签名</th><th>通信（来源 + 时间）</th></tr></thead><tbody>');
     for (const m of d.presence) {
       const st = m.status || { state: 'unknown' };
       let stHtml;
@@ -187,6 +193,19 @@ function renderHtml(d) {
         stHtml += '<div class="small">来源：' + esc(st.source || 'self') + ' · 更新 ' + esc(localTime(st.updatedAt)) + ' · 到期 ' + esc(localTime(st.expiresAt)) + '</div>';
       }
       const sg = m.signature || {};
+      const rt = m.runtime || { state: 'unknown' };
+      let rtHtml;
+      if (rt.state === 'working') {
+        rtHtml = '<span class="tag green">工作中</span>';
+        if (rt.label) rtHtml += ' <span class="text">' + esc(rt.label) + '</span>';
+        rtHtml += '<div class="small">来源：hook · 开始 ' + esc(localTime(rt.since)) + ' · 更新 ' + esc(localTime(rt.updatedAt)) + ' · 到期 ' + esc(localTime(rt.expiresAt)) + ' · lease ' + esc(rt.active) + '</div>';
+      } else if (rt.state === 'idle') {
+        rtHtml = '<span class="tag gray">空闲</span><div class="small">来源：hook · 更新 ' + esc(localTime(rt.updatedAt)) + '</div>';
+      } else if (rt.expired) {
+        rtHtml = '<span class="tag gray">未知</span><div class="small">工作钩子租约已过期（来源：hook；上次更新 ' + esc(localTime(rt.updatedAt)) + '）</div>';
+      } else {
+        rtHtml = '<span class="tag gray">未知</span><div class="small">未设置</div>';
+      }
       const sigHtml = sg.text
         ? esc(sg.text) + '<div class="small">来源：' + esc(sg.source || 'self') + (sg.updatedAt ? ' · 更新 ' + esc(localTime(sg.updatedAt)) : '') + '</div>'
         : '<span class="small">—</span>';
@@ -201,11 +220,23 @@ function renderHtml(d) {
           parts.push('<div>最近投递：' + esc(del.message) + ' · ' + esc(localTime(del.at)) + '<span class="small">（来源：' + esc(del.source) + '；时间 ' + esc(localTime(del.at)) + '）</span></div>');
         }
       }
-      out.push('<tr><td><b>' + esc(m.nickname) + '</b> <span class="small">' + esc(m.id) + '</span></td><td>' + stHtml + '</td><td>' + sigHtml + '</td><td>' + parts.join('') + '</td></tr>');
+      out.push('<tr><td><b>' + esc(m.nickname) + '</b> <span class="small">' + esc(m.id) + '</span></td><td>' + stHtml + '</td><td>' + rtHtml + '</td><td>' + sigHtml + '</td><td>' + parts.join('') + '</td></tr>');
     }
     out.push('</tbody></table>');
   }
   out.push('<div class="small">通信信号只列时间与投递结果，不展示消息正文；普通成员在 CLI 里只能看到公开自报、签名与共同可见群最近发言（本页是主人视角）。</div>');
+  out.push('</section>');
+  // 工作中暂存（dsh-collab 在收件人 working 时暂存，不送进对话；只读展示给主人）
+  out.push('<section><h2>工作中暂存 <span class="small">（收件人处于工作中：消息直接显示，不送进对话/不叫醒；回到空闲后只把最早 1 条送进对话）</span></h2>');
+  if (d.heldError) out.push('<div class="small">读不了暂存消息：' + esc(d.heldError) + '</div>');
+  else if (!d.held || !d.held.length) out.push('<div class="small">（没有暂存消息）</div>');
+  else {
+    out.push('<div class="small">共 ' + esc(d.heldTotal || d.held.length) + ' 条（按暂存时间从早到晚；最早一条会先被送进对话）</div>');
+    for (const h of d.held) {
+      const scopeTxt = h.scope === 'group' ? ('群聊' + (h.roomName ? ' · ' + h.roomName : '')) : '私聊';
+      out.push('<div class="item"><div class="head"><b>' + esc(h.from || '?') + ' → ' + esc(h.accountName) + '</b> <span class="small">（' + esc(h.account) + '）</span> · ' + esc(scopeTxt) + ' · ' + esc(localTime(h.at || h.heldAt)) + (h.targetLabel ? ' · 目标 ' + esc(h.targetLabel) : '') + '</div><div class="text">' + esc(h.text) + '</div><div class="small">暂存于 ' + esc(localTime(h.heldAt)) + ' · 空闲后按顺序送进对话</div></div>');
+    }
+  }
   out.push('</section>');
   // 闹钟
   const c = d.clock || {};

@@ -16,6 +16,7 @@ export const INBOX_PATH = path.join(COLLAB_DIR, 'inbox.jsonl');
 export const ROOMS_PATH = path.join(COLLAB_DIR, 'rooms.json');
 export const MESSAGES_PATH = path.join(COLLAB_DIR, 'messages.jsonl');
 export const OWNER_TO_ROOM_PREFIX = 'owner-to-';
+const RECEIPTS_PATH = path.join(COLLAB_DIR, 'inbox-receipts.jsonl');
 
 const DSH_HOME = path.join(os.homedir(), '.dsh');
 const WORKSPACE_STORAGE = path.join(DSH_HOME, 'storages', 'workspace.json');
@@ -223,6 +224,17 @@ export function newDispatchFailures(since) {
   } catch { return []; }
 }
 // 收件箱被取走 → 稍等 dispatch 落地，把 dsh-collab 的「没送到」也报出来（如 Codex 桥限流）
+function lastReceiptFor(entryId) {
+  if (!entryId) return null;
+  try {
+    let last = null;
+    for (const l of fs.readFileSync(RECEIPTS_PATH, 'utf8').split('\n')) {
+      if (!l.trim()) continue;
+      try { const r = JSON.parse(l); if (r && String(r.id) === String(entryId)) last = r; } catch { }
+    }
+    return last;
+  } catch { return null; }
+}
 export async function finishDelivery(entryId, before, okLine) {
   const drained = await waitDrained(entryId, 4500);
   if (!drained) {
@@ -233,5 +245,8 @@ export async function finishDelivery(entryId, before, okLine) {
   await new Promise((r) => setTimeout(r, 1200));
   const failures = newDispatchFailures(before);
   for (const t of failures) console.log('  ⚠ ' + t);
-  return { drained: true, failures };
+  const last = lastReceiptFor(entryId);
+  const held = !!(last && last.reason === 'held');
+  if (held) console.log('  ⏸ 收件人处于工作中：这条消息已暂存（不叫醒），回到空闲后只把最早 1 条送进对话。');
+  return { drained: true, failures, held };
 }

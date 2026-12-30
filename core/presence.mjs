@@ -19,6 +19,10 @@ export const SIGNATURE_MAX = 120;
 export const SOURCE_GROUP = 'dsh-collab rooms.json + messages.jsonl';
 export const SOURCE_DM = 'agentsfront data/wechat/dm';
 export const SOURCE_RECEIPTS = 'dsh-collab inbox-receipts.jsonl';
+export const WORK_STATE_PATH = path.join(COLLAB_DIR, 'work-state.json');
+export const HELD_STORE_PATH = path.join(COLLAB_DIR, 'held.json');
+export const WORK_DEFAULT_TTL_MS = 30 * 60 * 1000;
+const WORK_LOCK_DIR = path.join(PRESENCE_DIR, 'work-hook.lock');
 
 const DM_DIR = path.join(WECHAT_DATA, 'dm');
 const PAIRS_DIR = path.join(DM_DIR, 'pairs');
@@ -219,6 +223,211 @@ export function resolveSignature(rec) {
   return { text: sg.text, updatedAt: typeof sg.updatedAt === 'string' ? sg.updatedAt : null, source: 'self' };
 }
 
+// ---- 工作钩子（runtime，与自报 status 分开；lease/token/并发/TTL；文件在 dsh-collab 目录，投递层只读） ----
+function ownGet(obj, key) { return isPlainObject(obj) && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined; }
+function isSafeTtl(v) { return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= MAX_TTL_MS; }
+function emptyWorkState() { return { version: 1, updatedAt: iso(Date.now()), accounts: {} }; }
+
+function workKeysForAccount(account) {
+  const keys = [];
+  const add = (k) => { if (k && !keys.includes(k)) keys.push(k); };
+  if (account && typeof account.id === 'string' && account.id) add('id:' + account.id);
+  const sid = account && typeof account.sessionId === 'string' ? account.sessionId.trim() : '';
+  if (sid) add('session:' + sid);
+  const t = accountTransport(account);
+  if (t && (t.kind === 'codex' || t.kind === 'qwen' || t.kind === 'antigravity')) add('bridge:' + t.kind + ':' + String(t.target || 'primary'));
+  if (account && typeof account.workspace === 'string' && account.workspace.trim()) add('ws:' + normPath(account.workspace));
+  return keys;
+}
+
+function validateWorkState(ws) {
+  if (!isPlainObject(ws)) throw new Error('工作钩子状态文件格式不对（顶层必须是对象）：' + WORK_STATE_PATH);
+  if (ws.version !== 1) throw new Error('工作钩子状态文件版本不支持（只接受 version:1）：' + WORK_STATE_PATH);
+  if (!isPlainObject(ws.accounts)) throw new Error('工作钩子状态文件格式不对（accounts 必须是对象）：' + WORK_STATE_PATH);
+  for (const [id, rec] of Object.entries(ws.accounts)) {
+    if (!isPlainObject(rec)) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + ' 必须是对象）：' + WORK_STATE_PATH);
+    if (rec.state !== 'working' && rec.state !== 'idle') throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.state 不合法）：' + WORK_STATE_PATH);
+    if (typeof rec.since !== 'string' || finiteOrNull(rec.since) === null) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.since 不合法）：' + WORK_STATE_PATH);
+    if (typeof rec.updatedAt !== 'string' || finiteOrNull(rec.updatedAt) === null) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.updatedAt 不合法）：' + WORK_STATE_PATH);
+    if (!Array.isArray(rec.keys) || rec.keys.some((k) => typeof k !== 'string')) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.keys 必须是字符串数组）：' + WORK_STATE_PATH);
+    if (!Array.isArray(rec.leases)) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.leases 必须是数组）：' + WORK_STATE_PATH);
+    if (rec.label !== undefined && rec.label !== null && typeof rec.label !== 'string') throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.label 必须是字符串）：' + WORK_STATE_PATH);
+    for (const l of rec.leases) {
+      if (!isPlainObject(l)) throw new Error('工作钩子状态文件 lease 格式不对（accounts.' + id + '.leases 元素必须是对象）：' + WORK_STATE_PATH);
+      if (typeof l.id !== 'string' || !l.id) throw new Error('工作钩子状态文件 lease 缺少 id（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (typeof l.startedAt !== 'string' || finiteOrNull(l.startedAt) === null) throw new Error('工作钩子状态文件 lease.startedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (typeof l.updatedAt !== 'string' || finiteOrNull(l.updatedAt) === null) throw new Error('工作钩子状态文件 lease.updatedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (typeof l.expiresAt !== 'string' || finiteOrNull(l.expiresAt) === null) throw new Error('工作钩子状态文件 lease.expiresAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (!isSafeTtl(l.ttlMs)) throw new Error('工作钩子状态文件 lease.ttlMs 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (l.label !== undefined && l.label !== null && typeof l.label !== 'string') throw new Error('工作钩子状态文件 lease.label 必须是字符串（accounts.' + id + '）：' + WORK_STATE_PATH);
+    }
+    if (rec.state === 'working' && rec.leases.length === 0) throw new Error('工作钩子状态文件记录不一致（working 却没有 lease；accounts.' + id + '）：' + WORK_STATE_PATH);
+  }
+}
+
+export function readWorkState() {
+  let raw;
+  try { raw = fs.readFileSync(WORK_STATE_PATH, 'utf8'); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return emptyWorkState();
+    throw new Error('读不了工作钩子状态文件（' + WORK_STATE_PATH + '）：' + errMsg(e));
+  }
+  let j;
+  try { j = JSON.parse(raw); } catch { throw new Error('工作钩子状态文件不是合法 JSON：' + WORK_STATE_PATH); }
+  validateWorkState(j);
+  return j;
+}
+
+function writeWorkStateAtomic(ws) {
+  fs.mkdirSync(COLLAB_DIR, { recursive: true });
+  const tmp = WORK_STATE_PATH + '.' + process.pid + '.' + Date.now().toString(36) + '.' + Math.random().toString(36).slice(2, 8) + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(ws, null, 2) + '\n');
+    fs.renameSync(tmp, WORK_STATE_PATH);
+  } finally { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { } }
+}
+
+function updateWorkState(mutator, nowMs = Date.now()) {
+  fs.mkdirSync(PRESENCE_DIR, { recursive: true });
+  const token = acquireLock(WORK_LOCK_DIR, 5000);
+  if (!token) throw new Error('工作钩子状态文件被占用（work-hook.lock 5 秒没拿到）；稍后再试。');
+  try {
+    const ws = readWorkState();
+    mutator(ws, nowMs);
+    ws.updatedAt = iso(nowMs);
+    validateWorkState(ws);
+    writeWorkStateAtomic(ws);
+  } finally { releaseLock(WORK_LOCK_DIR, token); }
+}
+
+function leasesActive(rec, nowMs) {
+  if (!rec || rec.state !== 'working' || !Array.isArray(rec.leases)) return [];
+  return rec.leases.filter((l) => { const t = finiteOrNull(l.expiresAt); return t !== null && t > nowMs; });
+}
+
+// 读时判断：working + 未过期 lease = working；working 但全过期 = unknown（不显示空闲）；idle 记录 = idle；没记录 = unknown。
+export function workRuntimeFor(accountId, nowMs = Date.now(), workState) {
+  let ws = workState;
+  if (ws === undefined) {
+    try { ws = readWorkState(); }
+    catch { return { state: 'unknown', source: null, active: 0, since: null, updatedAt: null, expiresAt: null }; }
+  }
+  const rec = ownGet(ws && ws.accounts, accountId);
+  if (!isPlainObject(rec)) return { state: 'unknown', source: null, active: 0, since: null, updatedAt: null, expiresAt: null };
+  const active = leasesActive(rec, nowMs);
+  const base = { source: 'hook', active: active.length, since: typeof rec.since === 'string' ? rec.since : null, updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : null };
+  if (rec.state === 'working' && active.length) {
+    const maxExp = Math.max(...active.map((l) => finiteOrNull(l.expiresAt)));
+    return { state: 'working', ...base, expiresAt: iso(maxExp), label: typeof rec.label === 'string' && rec.label ? rec.label : null };
+  }
+  if (rec.state === 'working') return { state: 'unknown', ...base, active: 0, expiresAt: null, expired: true, label: typeof rec.label === 'string' && rec.label ? rec.label : null };
+  return { state: 'idle', ...base, active: 0, expiresAt: null };
+}
+
+function newLeaseId() { return 'hook-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8); }
+function cleanLeaseLabel(label) {
+  if (label === undefined || label === null || label === '') return null;
+  const t = cleanSingleLine(String(label), '标签', NOTE_MAX);
+  return t || null;
+}
+
+export function startWorkLease(account, opts = {}) {
+  if (!isPresenceMember(account)) throw new Error('只有成员账号能开始工作钩子。');
+  const now = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+  const ttlMs = opts.ttlMs === undefined ? WORK_DEFAULT_TTL_MS : Number(opts.ttlMs);
+  if (!Number.isFinite(ttlMs) || !Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) throw new Error('工作钩子有效期必须是大于 0 且不超过 24 小时。');
+  const label = cleanLeaseLabel(opts.label);
+  const lease = { id: newLeaseId(), label, ttlMs, startedAt: iso(now), updatedAt: iso(now), expiresAt: iso(now + ttlMs) };
+  updateWorkState((ws, nowMs) => {
+    const prev = ownGet(ws.accounts, account.id);
+    const active = leasesActive(prev, nowMs);
+    const wasWorking = !!(prev && prev.state === 'working' && active.length);
+    ws.accounts[account.id] = {
+      state: 'working',
+      since: wasWorking ? prev.since : iso(nowMs),
+      updatedAt: iso(nowMs),
+      keys: workKeysForAccount(account),
+      label: label || (wasWorking && prev && typeof prev.label === 'string' ? prev.label : null),
+      leases: [...active, lease],
+    };
+  }, now);
+  return { lease, runtime: workRuntimeFor(account.id, now, readWorkState()) };
+}
+
+export function heartbeatWorkLease(accountId, leaseId, opts = {}) {
+  const now = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+  let out = null;
+  updateWorkState((ws, nowMs) => {
+    const rec = ownGet(ws.accounts, accountId);
+    const leases = rec && Array.isArray(rec.leases) ? rec.leases : [];
+    const i = leases.findIndex((l) => l && l.id === leaseId);
+    if (i < 0) throw new Error('找不到这个工作钩子 lease（可能已结束或被清理）：' + leaseId);
+    const cur = leases[i];
+    if (!(finiteOrNull(cur.expiresAt) > nowMs)) throw new Error('这个工作钩子 lease 已过期，请重新 start：' + leaseId);
+    const ttlMs = opts.ttlMs === undefined ? cur.ttlMs : Number(opts.ttlMs);
+    if (!Number.isFinite(ttlMs) || !Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) throw new Error('工作钩子有效期必须是大于 0 且不超过 24 小时。');
+    const next = { ...cur, ttlMs, updatedAt: iso(nowMs), expiresAt: iso(nowMs + ttlMs) };
+    const activeRest = leases.filter((l, idx) => idx !== i && l && finiteOrNull(l.expiresAt) > nowMs);
+    ws.accounts[accountId] = { ...rec, state: 'working', updatedAt: iso(nowMs), keys: rec.keys || [], leases: [...activeRest, next] };
+    out = next;
+  }, now);
+  return { lease: out, runtime: workRuntimeFor(accountId, now, readWorkState()) };
+}
+
+export function endWorkLease(accountId, leaseId, opts = {}) {
+  const now = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+  let idle = false;
+  updateWorkState((ws, nowMs) => {
+    const rec = ownGet(ws.accounts, accountId);
+    const leases = rec && Array.isArray(rec.leases) ? rec.leases : [];
+    const i = leases.findIndex((l) => l && l.id === leaseId);
+    if (i < 0) throw new Error('找不到这个工作钩子 lease（可能已结束或被清理）：' + leaseId);
+    const rest = leases.filter((_, idx) => idx !== i).filter((l) => l && finiteOrNull(l.expiresAt) > nowMs);
+    if (rest.length) {
+      ws.accounts[accountId] = { ...rec, state: 'working', updatedAt: iso(nowMs), keys: rec.keys || [], leases: rest };
+    } else {
+      idle = true;
+      ws.accounts[accountId] = { ...rec, state: 'idle', since: iso(nowMs), updatedAt: iso(nowMs), keys: rec.keys || [], leases: [] };
+    }
+  }, now);
+  return { ended: leaseId, runtime: workRuntimeFor(accountId, now, readWorkState()), idle };
+}
+
+// 总览页（主人视角）：读 dsh-collab 写出的 held.json（收件人工作中被暂存的消息；只读显示）
+export function collectOverviewHeld(accounts) {
+  let raw = null;
+  try { raw = fs.readFileSync(HELD_STORE_PATH, 'utf8'); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return { items: [], total: 0, error: null };
+    return { items: [], total: 0, error: '读不了暂存消息文件（' + HELD_STORE_PATH + '）：' + errMsg(e) };
+  }
+  let j;
+  try { j = JSON.parse(raw); } catch { return { items: [], total: 0, error: '暂存消息文件不是合法 JSON：' + HELD_STORE_PATH }; }
+  if (!isPlainObject(j) || !Array.isArray(j.items)) return { items: [], total: 0, error: '暂存消息文件格式不对：' + HELD_STORE_PATH };
+  const byId = new Map((accounts || []).map((a) => [a.id, a]));
+  const items = [];
+  for (const it of j.items) {
+    if (!isPlainObject(it) || typeof it.id !== 'string' || typeof it.account !== 'string' || typeof it.text !== 'string') continue;
+    const target = byId.get(it.account);
+    const m = isPlainObject(it.member) ? it.member : null;
+    items.push({
+      id: it.id,
+      at: typeof it.at === 'string' ? it.at : '',
+      heldAt: typeof it.heldAt === 'string' ? it.heldAt : '',
+      account: it.account,
+      accountName: target ? (target.nickname || target.id) : it.account,
+      scope: it.scope === 'group' ? 'group' : 'dm',
+      room: typeof it.room === 'string' ? it.room : '',
+      roomName: typeof it.roomName === 'string' ? it.roomName : '',
+      from: typeof it.from === 'string' ? it.from : '',
+      text: it.text,
+      targetLabel: m ? String(m.alias || m.label || m.sessionId || '') : '',
+    });
+  }
+  items.sort((a, b) => (finiteOrNull(a.heldAt) || 0) - (finiteOrNull(b.heldAt) || 0));
+  return { items, total: items.length, error: null };
+}
+
 // ---- 通信信号（只读 existing 数据；不输出正文） ----
 function normPath(p) {
   try { return path.resolve(String(p)).replace(/[\\/]+$/, '').toLowerCase(); }
@@ -365,6 +574,7 @@ function scanPrivateLast(accounts) {
 }
 const DELIVERY_MESSAGES = {
   ok: '已投递（有消费回执）',
+  held: '已暂存（收件人工作中，空闲后送进对话）',
   'already-delivered': '已分发（重复尝试已跳过）',
   'in-flight': '状态未知（同一投递的另一次尝试进行中）',
   unknown: '状态未知（投递结果不确定）',
@@ -381,6 +591,7 @@ export function classifyDeliveryReceipt(receipt) {
   const r = receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
   if (!r) return { outcome: 'unknown', code: 'unknown', message: DELIVERY_MESSAGES.unknown };
   const reason = typeof r.reason === 'string' ? r.reason : '';
+  if (reason === 'held') return { outcome: 'held', code: 'held', message: DELIVERY_MESSAGES.held };
   if (reason === 'already-delivered') return { outcome: 'skipped', code: 'already-delivered', message: DELIVERY_MESSAGES['already-delivered'] };
   if (r.unknown === true || reason === 'in-flight' || reason === 'unknown' || reason === 'error') {
     const code = (reason === 'in-flight' || reason === 'unknown' || reason === 'error') ? reason : 'unknown';
@@ -423,6 +634,8 @@ export function buildPresenceReport(accounts, caller, targetAccounts, nowMs = Da
   const members = Array.isArray(targetAccounts) ? targetAccounts : [];
   let privateTimes = null;
   const getPrivateLast = () => { if (!privateTimes) privateTimes = scanPrivateLast(accounts); return privateTimes; };
+  let workState = null;
+  try { workState = readWorkState(); } catch { workState = null; }
   const out = [];
   for (const target of members) {
     const rec = store.members[target.id] && typeof store.members[target.id] === 'object' ? store.members[target.id] : null;
@@ -434,12 +647,18 @@ export function buildPresenceReport(accounts, caller, targetAccounts, nowMs = Da
       communication.privateLastMessage = pm !== undefined ? { at: iso(pm), source: SOURCE_DM } : null;
       communication.lastDelivery = lastDeliveryTo(target.id);
     }
+    let runtime = workRuntimeFor(target.id, nowMs, workState || emptyWorkState());
+    if (visibility === 'public' && Object.prototype.hasOwnProperty.call(runtime, 'label')) {
+      const { label, ...rest } = runtime;
+      runtime = rest;
+    }
     out.push({
       id: target.id,
       nickname: target.nickname || target.id,
       visibility,
       status: resolveStatus(rec, nowMs),
       signature: resolveSignature(rec),
+      runtime,
       communication,
     });
   }
@@ -465,6 +684,13 @@ function statusText(st) {
   }
   return (STATUS_LABELS[st.state] || st.state) + (st.note ? ' — ' + st.note : '') + '（来源：' + st.source + '；更新 ' + localTime(st.updatedAt) + '；到期 ' + localTime(st.expiresAt) + '）';
 }
+function runtimeText(rt) {
+  if (!rt || !rt.state) return '未知（未设置）';
+  if (rt.state === 'working') return '工作中（来源：hook；开始 ' + localTime(rt.since) + '；更新 ' + localTime(rt.updatedAt) + '；到期 ' + localTime(rt.expiresAt) + '；活动 lease ' + rt.active + '）' + (rt.label ? ' — ' + rt.label : '');
+  if (rt.state === 'idle') return '空闲（来源：hook；更新 ' + localTime(rt.updatedAt) + '）';
+  if (rt.expired) return '未知（工作钩子租约已过期；来源：hook；上次更新 ' + localTime(rt.updatedAt) + '）';
+  return '未知（未设置）';
+}
 function commLines(m) {
   const c = m.communication || {};
   const out = [];
@@ -487,6 +713,7 @@ export function formatPresenceReport(report) {
     lines.push(m.nickname + '（' + m.id + '）· ' + visibilityLabel(m.visibility));
     lines.push('  自报：' + statusText(m.status));
     lines.push('  签名：' + (m.signature && m.signature.text ? m.signature.text + '（来源：' + (m.signature.source || 'self') + (m.signature.updatedAt ? '；更新 ' + localTime(m.signature.updatedAt) : '') + '）' : '—'));
+    lines.push('  运行（钩子）：' + runtimeText(m.runtime));
     lines.push(...commLines(m));
   }
   return lines.join('\n');

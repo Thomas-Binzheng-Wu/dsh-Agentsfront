@@ -99,6 +99,9 @@ node agent.mjs presence set busy --note "写文档" --ttl 2h --as alice
 node agent.mjs presence clear --as alice         # 只清状态；签名不变
 node agent.mjs presence signature set "签名文字" --as alice
 node agent.mjs presence signature clear --as alice
+node agent.mjs presence hook start --label "写文档" --as alice      # 工作钩子：返回 lease（默认 30m）
+node agent.mjs presence hook heartbeat <lease> --ttl 30m --as alice # 续期
+node agent.mjs presence hook end <lease> --as alice                 # 只释放自己的 lease；最后一个结束→运行空闲
 # 加 --json 得结构化结果（caller / view / generatedAt / members…）
 ```
 
@@ -106,10 +109,12 @@ node agent.mjs presence signature clear --as alice
 - 状态：`busy`（忙碌）/ `free`（空闲）/ `away`（暂离）/ `waiting`（等待确认）；未设置、过期或 `clear` 显示 `unknown`（未知）。`--ttl` 默认 2h、最长 24h（`30m` / `2h` / `1d` 等）；**过期只在读取时判断**（不跑后台时钟）。
 - 备注和签名都是单行、公开；备注 ≤80 字、签名 ≤120 字（按 Unicode 码点计）。签名独立长期保存（`data/presence/state.json`），不受状态更新、过期或 `clear` 影响。
 - 自报与通信信号**分开显示并注明来源/时间，不推断在线、离线或空闲**。普通成员看别人只能看到公开自报、签名和**共同可见群**的最近发言时间；本人和主人可另看最近的私聊时间与投递回执；所有通信信号只显示时间/结果，**不输出正文**。
-- 第一版不做排队推断、不采集运行状态（DSH / Codex / Qwen / Antigravity 的运行态后续另做适配）。
+- 第一版不做排队推断，也不自动采集 DSH / Codex / Qwen / Antigravity 的内部运行态；**工作钩子**由调用方显式调用（见下）。
 - 共同群判断与发言人归属只按强标识唯一解析：**桥成员**（`codex` / `qwen` / `antigravity`）只认唯一 `kind + target`，显式目标不符不回落、不按工作区猜测；**session 成员**只在 DSH 候选账号里解析（唯一 `sessionId`；无匹配时才退到唯一工作区；没配 `transport` 但有 `workspace` 视为默认 DSH），不会匹配桥账号。冲突/歧义一律不授权。群消息的 `from` 只有在该房间内唯一对应一个成员时才计入——未映射到账号的成员也保留名字参与歧义判断（不会先过滤后变唯一）；换账号顺序不影响结果。
 - 私聊最近消息时间对所有私聊记录一次扫描、按每行完整 `from`/`to` 账号 id 聚合给双方（不按文件名 `--` 拆分账号）；缺参与方、自己发给自己、未知参与方、时间非法的行不归属，含 `--` 的账号 id 不会串号。
 - 通信回执只显示白名单结果与固定说明（`已投递` / `状态未知` / `已分发（重复尝试已跳过）` / `投递失败` 等）；`unknown`/`in-flight` 保留为未知、`already-delivered` 标为跳过，**不回传原始 `reason`/`error` 文本**。
+- **工作钩子（运行状态，与自报分开）**：`presence hook start [--label "…"] [--ttl 30m]` 创建 lease（默认 30m、最长 24h；返回 lease id），`heartbeat <lease> [--ttl …]` 续期，`end <lease>` 只释放自己的 lease；同账号可并发多个 lease，最后一个结束才回到 idle；过期只在读取时判断 → unknown（不显示空闲）；不改自报 `status` / 签名。状态写 dsh-collab 目录的 `work-state.json`（只由 AgentsFront 写；含 `id:` / `session:` / `bridge:` / `ws:` 身份 keys），供 dsh-collab 投递层只读；坏数据拒写并保原件。
+- **工作中暂存（总览页）**：收件人处于 working（有未过期 lease）时，dsh-collab 不把新消息送进对话/不叫醒，暂存到同目录 `held.json`；总览页新增「工作中暂存」直接显示这些消息（主人视角；文本转义），`/api.json` 增加 `held` / `heldTotal`。回到 idle 或租约过期后只把**最早 1 条**按原路送进对话，其余继续暂存等下一次 working→idle；空闲时新消息直接投递。投递回执白名单新增 `held`（已暂存（收件人工作中，空闲后送进对话））。
 - 备注/签名拒绝换行、`U+2028`/`U+2029` 行分隔符与控制字符。`data/presence/state.json` 校验 `version:1` 与成员记录结构，旧存的 `status.note` / `signature.text` 也复用同一套单行、非空白、限长校验；坏数据读取报错、拒写并保留原件（需人工修正 state.json）。
 - **本机可信视角**：`--as <账号>` 只是选择以谁的身份查看/写入，没有独立身份认证；`presence show` 的成员/本人/主人权限按 `--as` 或当前目录身份判定。`serve` 总览页与 `/api.json` 是本机主人视角，同样没有独立认证——只监听 127.0.0.1，别当公网服务用。
 - 数据只在 `data/presence/`（`AGENTS_FRONT_DATA` 隔离）；并发写用 core 锁 + 原子替换；不写 dsh-collab 的队列、不叫醒、不增加未读；`status` 的输出与语义保持不变。
@@ -139,10 +144,10 @@ test/                node:test 隔离测试
 
 ```powershell
 npm test
-# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs
+# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs
 ```
 
-当前 46 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8）。
+当前 49 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 3）。
 
 ## 版本与发布
 
