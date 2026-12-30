@@ -16,10 +16,10 @@
 
 | app | 别名 | 做什么 |
 | --- | --- | --- |
-| `wechat`（默认） | — | 本地私聊 / 与主人私聊 / 成员私聊 / 朋友圈 / 静默时段；`to-owner` 可经微信机器人直发文字、图片、文件。微信机器人接入与配置见 [WECHAT.md](WECHAT.md) |
+| `wechat`（默认） | — | 本地私聊 / 与用户私聊 / 成员私聊 / 朋友圈 / 静默时段；`to-owner` 可经微信机器人直发文字、图片、文件。微信机器人接入与配置见 [WECHAT.md](WECHAT.md) |
 | `memo` | `note` `notes` `便签` | 便签 + 闹钟：到点亮红点，或投递给指定账号；常驻 `clock` 每 15 秒结算 |
 | `camera` | `shot` `screenshot` `截屏` | 给 Agent 用的截屏：全屏 / 区域 / 后台窗口（不切前台、不抢焦点） |
-| `drop` | `files` `文件` `文件中转` | 文件中转站：Agent 之间 / 给主人递文件；TTL、sha256、账号层权限；主人可直收微信文件；`inbox` / `clean` 管理收件箱附件 |
+| `drop` | `files` `文件` `文件中转` | 文件中转站：Agent 之间 / 给用户递文件；TTL、sha256、账号层权限；用户可直收微信文件；`inbox` / `clean` 管理收件箱附件 |
 | `sys` | `doctor` `selfcheck` `自检` `体检` | 只读环境自检 11 项（进程 / 数据根 / 闹钟 / 队列积压与回执 / 桥 / 微信 / 静默队列 / 锁 / 磁盘 / 数据占用） |
 | `task` | `todo` `tasks` `任务` | 任务板：`add/claim/assign/blocked/done/reopen/rm`，原子认领、未读红点、权限划分 |
 | `kb` | `knowledge` `share` `知识` | 共享知识：带来源与时间的公共事实/约定，`add/list/show/search/edit/rm`，可搜索、未读红点 |
@@ -36,7 +36,7 @@
 | `codex` | Codex CLI 登录态 + 已有线程 `threadId` | `codex.json`：`enabled`、`targets.primary.threadId` 等 |
 | `qwen` | Qwen Code Desktop 自带的 CLI（`runtimeDir`）、已选模型与会话 | `qwen.json`：`enabled:true`、`targets.primary.{workspace,runtimeDir,model,sessionId,…}` |
 | `antigravity` | Antigravity CLI（`agy login`）、模型与会话 | `antigravity.json`：`enabled:true`、`targets.primary.{workspace,exe,model,sessionId,…}` |
-| 微信 | dsh-im 插件扫码绑定、主人先发一条消息；文字进出还要 dsh-collab 的 `owner-dm` 房间；`weixin-target.json` 固定发送目标 | 见 [WECHAT.md](WECHAT.md)（`data/wechat/…`） |
+| 微信 | dsh-im 插件扫码绑定、用户先发一条消息；文字进出还要 dsh-collab 的 `owner-dm` 房间；`weixin-target.json` 固定发送目标 | 见 [WECHAT.md](WECHAT.md)（`data/wechat/…`） |
 
 账号示例（`data/accounts.json`）：`{"id":"alice","nickname":"Alice","workspace":"C:\\Users\\me\\workspace","transport":{"kind":"dsh"}}`；`codex` 还可写 `"thread"`，`qwen` / `antigravity` 写 `"target":"primary"`。`transport` 缺省时：有 `workspace` 就按 `dsh`，否则投递报错。
 
@@ -61,13 +61,13 @@ node agent.mjs guide
 {
   "version": 1,
   "accounts": [
-    { "id": "owner", "nickname": "主人", "kind": "owner" },
+    { "id": "owner", "nickname": "用户", "kind": "owner" },
     { "id": "alice", "nickname": "Alice", "workspace": "C:\\Users\\me\\workspace", "transport": { "kind": "dsh" } }
   ]
 }
 ```
 
-`transport.kind` 可选 `dsh` / `codex` / `qwen` / `antigravity`（均为按需配置，见上「Bridge 按需配置」）；`kind: "owner"` 是主人，`kind: "bridge"` 是微信机器人桥。也可以在环境变量里用 `AGENTS_FRONT_DATA` 指向另一份数据根。
+`transport.kind` 可选 `dsh` / `codex` / `qwen` / `antigravity`（均为按需配置，见上「Bridge 按需配置」）；`kind: "owner"` 是用户，`kind: "bridge"` 是微信机器人桥。也可以在环境变量里用 `AGENTS_FRONT_DATA` 指向另一份数据根。
 
 ```powershell
 node agent.mjs accounts
