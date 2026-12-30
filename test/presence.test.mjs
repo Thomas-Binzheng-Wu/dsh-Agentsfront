@@ -452,6 +452,197 @@ test('群成员身份：强标识优先、账号换序无影响；同名/强标�
   } finally { env.cleanup() }
 })
 
+function makeSignalEnv({ workspaceNames = [], makeAccounts, rooms = [], messages = [], pairFiles = {}, dmFiles = {} }) {
+  let tmpBase = os.tmpdir()
+  if (!path.isAbsolute(tmpBase) || !fs.existsSync(tmpBase)) tmpBase = path.resolve(path.dirname(AGENT), 'test', '.tmp')
+  fs.mkdirSync(tmpBase, { recursive: true })
+  const root = fs.mkdtempSync(path.join(tmpBase, 'agentsfront-presence-signals-'))
+  const data = path.join(root, 'data')
+  fs.mkdirSync(data, { recursive: true })
+  const ws = {}
+  for (const n of workspaceNames) { ws[n] = path.join(root, 'ws-' + n); fs.mkdirSync(ws[n], { recursive: true }) }
+  fs.writeFileSync(path.join(data, 'accounts.json'), JSON.stringify({ version: 1, accounts: makeAccounts(ws) }, null, 2))
+  const collab = path.join(data, 'collab')
+  const dm = path.join(data, 'wechat', 'dm')
+  const pairs = path.join(dm, 'pairs')
+  for (const p of [collab, dm, pairs]) fs.mkdirSync(p, { recursive: true })
+  const resolvedRooms = typeof rooms === 'function' ? rooms(ws) : rooms
+  fs.writeFileSync(path.join(collab, 'rooms.json'), JSON.stringify({ rooms: resolvedRooms }))
+  fs.writeFileSync(path.join(collab, 'messages.jsonl'), messages.map((m) => JSON.stringify(m)).join('\n') + '\n')
+  for (const [f, lines] of Object.entries(pairFiles)) fs.writeFileSync(path.join(pairs, f), lines.map((l) => typeof l === 'string' ? l : JSON.stringify(l)).join('\n') + '\n')
+  for (const [f, lines] of Object.entries(dmFiles)) fs.writeFileSync(path.join(dm, f), lines.map((l) => typeof l === 'string' ? l : JSON.stringify(l)).join('\n') + '\n')
+  const dshHome = path.join(root, 'dsh-home')
+  fs.mkdirSync(dshHome, { recursive: true })
+  const env = { ...process.env, AGENTS_FRONT_DATA: data, AGENTS_FRONT_DSH_HOME: dshHome, NO_COLOR: '1' }
+  delete env.AGENTS_FRONT_COLLAB_DIR
+  const run = (args, opts = {}) => spawnSync(process.execPath, [AGENT, ...args], { cwd: opts.cwd || root, env, encoding: 'utf8', timeout: 60000 })
+  const pr = (args, opts = {}) => { const r = run(['presence', ...args], opts); return { code: r.status, out: ((r.stdout || '') + (r.stderr || '')).trim(), stdout: r.stdout || '' } }
+  const prj = (args, opts = {}) => { const r = pr([...args, '--json'], opts); let json = null; try { json = JSON.parse(r.stdout) } catch { }; return { ...r, json } }
+  return { root, data, ws, env, run, pr, prj, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
+}
+
+test('桥/DSH 身份边界：桥只认唯一 kind+target（不按工作区回落）；session 只在 DSH 候选中解析（含默认 DSH）；同目录跨桥/跨 target 不误授权，正例可用', () => {
+  const env = makeSignalEnv({
+    workspaceNames: ['w', 'ws-bob', 'ws-carol', 'ws-dave'],
+    makeAccounts: (ws) => [
+      { id: 'owner', nickname: '主人', kind: 'owner' },
+      { id: 'alice', nickname: 'Alice', workspace: ws.w, transport: { kind: 'qwen', target: 'primary' } },
+      { id: 'bob', nickname: 'Bob', workspace: ws['ws-bob'], transport: { kind: 'codex', target: 'primary' } },
+      { id: 'carol', nickname: 'Carol', workspace: ws['ws-carol'], transport: { kind: 'dsh' }, sessionId: 's-c' },
+      { id: 'dave', nickname: 'Dave', workspace: ws['ws-dave'] }, // 没配 transport 但有 workspace = 默认 DSH
+    ],
+    rooms: (ws) => [
+      { id: 'bad-bridge', name: 'bad-bridge', members: [
+        { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+        { kind: 'qwen', alias: 'Sec', label: 'Sec', target: 'secondary', cwd: ws.w },
+        { kind: 'codex', alias: 'CX', label: 'CX', target: 'secondary', cwd: ws.w },
+      ] },
+      { id: 'bad-dsh', name: 'bad-dsh', members: [
+        { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+        { kind: 'session', sessionId: 's-x', alias: 'SX', label: 'SX', cwd: ws.w },
+      ] },
+      { id: 'bad-mix', name: 'bad-mix', members: [
+        { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+        { kind: 'qwen', alias: 'QX', label: 'QX', target: 'secondary', cwd: ws['ws-dave'] },
+      ] },
+      { id: 'good', name: 'good', members: [
+        { kind: 'qwen', alias: 'AQ', label: 'AQ', target: 'primary' },
+        { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+        { kind: 'session', sessionId: 's-c', alias: 'Cee', label: 'Cee' },
+        { kind: 'session', alias: 'Dee', label: 'Dee', cwd: ws['ws-dave'] },
+      ] },
+    ],
+    messages: [
+      { seq: 1, room: 'good', from: 'AQ', kind: 'agent', text: 'SECRET_MSG_ALICE', at: T('09:00:00.000') },
+      { seq: 2, room: 'good', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('09:10:00.000') },
+      { seq: 3, room: 'good', from: 'Cee', kind: 'agent', text: 'SECRET_MSG_CAROL', at: T('09:20:00.000') },
+      { seq: 4, room: 'good', from: 'Dee', kind: 'agent', text: 'SECRET_MSG_DAVE', at: T('09:30:00.000') },
+      { seq: 5, room: 'bad-bridge', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('10:00:00.000') },
+      { seq: 6, room: 'bad-bridge', from: 'Sec', kind: 'agent', text: 'SECRET_MSG_SEC', at: T('10:01:00.000') },
+      { seq: 7, room: 'bad-bridge', from: 'CX', kind: 'agent', text: 'SECRET_MSG_CX', at: T('10:02:00.000') },
+      { seq: 8, room: 'bad-dsh', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('10:10:00.000') },
+      { seq: 9, room: 'bad-dsh', from: 'SX', kind: 'agent', text: 'SECRET_MSG_SX', at: T('10:11:00.000') },
+      { seq: 10, room: 'bad-mix', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('10:20:00.000') },
+      { seq: 11, room: 'bad-mix', from: 'QX', kind: 'agent', text: 'SECRET_MSG_QX', at: T('10:21:00.000') },
+    ],
+  })
+  try {
+    const atOf = (v) => (v ? v.at : null)
+    const g = (target, as) => { const r = env.prj(['show', target, '--as', as]); assert.equal(r.code, 0, r.out); assert.ok(!r.out.includes('SECRET_'), target + '/' + as); return atOf(memberOf(r.json, target).communication.groupLastSpoke) }
+    // 正例：同群内 qwen/primary、codex/primary、session s-c、默认 DSH（无 sessionId，按 cwd 唯一）都能解析
+    assert.equal(g('bob', 'alice'), T('09:10:00.000'))
+    assert.equal(g('alice', 'alice'), T('09:00:00.000'))
+    assert.equal(g('carol', 'alice'), T('09:20:00.000'))
+    assert.equal(g('dave', 'alice'), T('09:30:00.000'))
+    assert.equal(g('alice', 'carol'), T('09:00:00.000'))
+    assert.equal(g('dave', 'carol'), T('09:30:00.000'))
+    assert.equal(g('alice', 'bob'), T('09:00:00.000'))
+    assert.equal(g('carol', 'bob'), T('09:20:00.000'))
+    assert.equal(g('dave', 'bob'), T('09:30:00.000'))
+    assert.equal(g('dave', 'carol'), T('09:30:00.000'))
+    // 反向：bad-bridge 里 qwen/secondary、codex/secondary 的 cwd 都是 Alice 的工作区；Alice 不能被按 cwd 拉进群
+    //（否则 Alice 看 Bob 会看到 bad-bridge 10:00 / bad-dsh 10:10 / bad-mix 10:20 或自己的 10:01/10:11）
+    assert.equal(g('bob', 'alice'), T('09:10:00.000'))
+    assert.equal(g('alice', 'alice'), T('09:00:00.000'))
+    // bad-dsh：session s-x 的 cwd=Alice 工作区（Alice 是 qwen，不是 DSH）→ 不解析给 Alice；old 会误授权
+    // bad-mix：qwen/secondary 的 cwd=Dave 工作区（Dave 是默认 DSH）→ 不解析给 Dave
+    assert.equal(g('bob', 'bob'), T('10:20:00.000')) // Bob 仍是四个群的合法成员（10:00 / 10:10 / 10:20 / 09:10）
+    assert.equal(g('dave', 'dave'), T('09:30:00.000'))
+    assert.equal(g('bob', 'dave'), T('09:10:00.000'))
+    assert.equal(g('dave', 'bob'), T('09:30:00.000'))
+  } finally { env.cleanup() }
+})
+
+test('私聊时间按行完整 from/to 聚合：含 -- 的账号 id 不串号；缺参与方/自环/未知参与方不归属', () => {
+  const env = makeSignalEnv({
+    workspaceNames: ['alice', 'dev', 'bob', 'carol'],
+    makeAccounts: (ws) => [
+      { id: 'owner', nickname: '主人', kind: 'owner' },
+      { id: 'alice', nickname: 'A老大', workspace: ws.alice, transport: { kind: 'dsh' }, sessionId: 's-a' },
+      { id: 'alice--dev', nickname: 'A开发', workspace: ws.dev, transport: { kind: 'dsh' }, sessionId: 's-dev' },
+      { id: 'bob', nickname: 'B同学', workspace: ws.bob, transport: { kind: 'codex', target: 'primary' } },
+      { id: 'carol', nickname: 'C同学', workspace: ws.carol, transport: { kind: 'qwen', target: 'primary' } },
+    ],
+    rooms: [],
+    messages: [],
+    pairFiles: {
+      'alice--dev--bob.jsonl': [{ seq: 1, from: 'alice--dev', to: 'bob', text: 'SECRET_PAIR_DEV', at: T('12:30:00.000') }],
+      'alice--bob.jsonl': [
+        { seq: 1, from: 'alice', text: 'SECRET_PAIR_MISSING', at: T('12:40:00.000') },
+        { seq: 2, from: 'alice', to: 'alice', text: 'SECRET_PAIR_SELF', at: T('12:41:00.000') },
+        { seq: 3, from: 'alice', to: '', text: 'SECRET_PAIR_EMPTY', at: T('12:42:00.000') },
+        { seq: 4, from: 'alice', to: 123, text: 'SECRET_PAIR_NUM', at: T('12:43:00.000') },
+        { seq: 5, from: 'alice', to: 'ghost', text: 'SECRET_PAIR_GHOST', at: T('12:44:00.000') },
+        { seq: 6, from: 'alice', to: 'bob', text: 'SECRET_PAIR_BADTIME', at: 'not-a-date' },
+      ],
+    },
+    dmFiles: {
+      'bob.jsonl': [
+        { seq: 1, from: 'owner', to: 'bob', text: 'SECRET_DM_BOB', at: T('12:20:00.000') },
+        { seq: 2, from: 'owner', text: 'SECRET_DM_BAD', at: T('12:59:00.000') },
+      ],
+      'carol.jsonl': [{ seq: 1, from: 'owner', to: 'carol', text: 'SECRET_DM_CAROL', at: T('12:15:00.000') }],
+    },
+  })
+  try {
+    const pm = (target, as) => { const r = env.prj(['show', target, '--as', as]); assert.equal(r.code, 0, r.out); assert.ok(!r.out.includes('SECRET_'), target + '/' + as); return memberOf(r.json, target).communication.privateLastMessage }
+    // 文件名是 alice--dev--bob.jsonl，但行里 from=alice--dev,to=bob：Alice 不是参与方 → 看不到 12:30；坏行都不归属
+    assert.equal(pm('alice', 'alice'), null)
+    // 真正的参与者 alice--dev 与 bob 都看到 12:30（bob 的 owner 私聊 12:20、bad 行 12:59 不覆盖）
+    assert.equal(pm('alice--dev', 'alice--dev').at, T('12:30:00.000'))
+    assert.equal(pm('bob', 'bob').at, T('12:30:00.000'))
+    // carol 的 owner 私聊 12:15 正常计入
+    assert.equal(pm('carol', 'carol').at, T('12:15:00.000'))
+    // 主人视角一次扫描按双方聚合，结果一致
+    const r = env.prj(['show', '--as', 'owner'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(memberOf(r.json, 'alice').communication.privateLastMessage, null)
+    assert.equal(memberOf(r.json, 'alice--dev').communication.privateLastMessage.at, T('12:30:00.000'))
+    assert.equal(memberOf(r.json, 'bob').communication.privateLastMessage.at, T('12:30:00.000'))
+    assert.equal(memberOf(r.json, 'carol').communication.privateLastMessage.at, T('12:15:00.000'))
+    assert.ok(!r.out.includes('SECRET_'))
+  } finally { env.cleanup() }
+})
+
+test('群别名表保留未映射成员：同名未绑定 session 使已绑定成员的同名 from 不归属', () => {
+  const env = makeSignalEnv({
+    workspaceNames: ['ws-bob', 'ws-carol', 'ws-ghost', 'ws-ghost2'],
+    makeAccounts: (ws) => [
+      { id: 'owner', nickname: '主人', kind: 'owner' },
+      { id: 'bob', nickname: 'Bob', workspace: ws['ws-bob'], transport: { kind: 'codex', target: 'primary' } },
+      { id: 'carol', nickname: 'Carol', workspace: ws['ws-carol'], transport: { kind: 'qwen', target: 'primary' } },
+    ],
+    rooms: (ws) => [
+      { id: 'g1', name: 'g1', members: [
+        { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+        { kind: 'session', sessionId: 's-ghost', alias: 'Bob', label: 'Bob', cwd: ws['ws-ghost'] },
+        { kind: 'qwen', alias: 'Carol', label: 'Carol', target: 'primary' },
+      ] },
+      { id: 'g2', name: 'g2', members: [
+        { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+        { kind: 'session', sessionId: 's-ghost2', alias: 'Ghost', label: 'Bob', cwd: ws['ws-ghost2'] },
+        { kind: 'qwen', alias: 'Carol', label: 'Carol', target: 'primary' },
+      ] },
+    ],
+    messages: [
+      { seq: 1, room: 'g1', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('09:00:00.000') },
+      { seq: 2, room: 'g1', from: 'Carol', kind: 'agent', text: 'SECRET_MSG_CAROL', at: T('09:10:00.000') },
+      { seq: 3, room: 'g2', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('09:20:00.000') },
+    ],
+  })
+  try {
+    const g = (target, as) => { const r = env.prj(['show', target, '--as', as]); assert.equal(r.code, 0, r.out); assert.ok(!r.out.includes('SECRET_'), target + '/' + as); return memberOf(r.json, target).communication.groupLastSpoke }
+    // g1：Bob 既是已绑定成员又是未绑定 session 的名字 → 不能先过滤后变唯一；g2：未绑定 session 的 label 也叫 Bob
+    assert.equal(g('bob', 'bob'), null)
+    assert.equal(g('bob', 'carol'), null)
+    assert.equal(g('bob', 'owner'), null)
+    // Carol 仍唯一可归属
+    assert.equal(g('carol', 'carol').at, T('09:10:00.000'))
+    assert.equal(g('carol', 'bob').at, T('09:10:00.000'))
+    assert.equal(g('carol', 'owner').at, T('09:10:00.000'))
+  } finally { env.cleanup() }
+})
+
 test('投递回执：白名单固定说明；unknown/in-flight 不显示失败；already-delivered 显示跳过；原始 reason/error 不回传', () => {
   const env = makeEnv()
   try {
@@ -521,6 +712,8 @@ test('state.json 坏数据（版本/记录/字段）拒写并保留原件', () =
     const dir = path.join(env.data, 'presence')
     fs.mkdirSync(dir, { recursive: true })
     const p = path.join(dir, 'state.json')
+    const future = T('11:00:00.000')
+    const okAt = T('09:00:00.000')
     const bad = [
       '{"version":1,"members":{"alice":[]}}',
       '{"version":2,"members":{}}',
@@ -528,9 +721,20 @@ test('state.json 坏数据（版本/记录/字段）拒写并保留原件', () =
       '{"version":1,"members":{"bob":"oops"}}',
       '{"version":1,"members":{"alice":{"signature":{"text":"x","updatedAt":"not-a-date"}}}}',
       '{not json',
+      // 旧存值也复用单行/限长规则：多行、纯空白、超长、U+2028 都拒写保原件
+      JSON.stringify({ version: 1, members: { alice: { signature: { text: 'line1\nline2', updatedAt: okAt } } } }),
+      JSON.stringify({ version: 1, members: { alice: { signature: { text: '   ', updatedAt: okAt } } } }),
+      JSON.stringify({ version: 1, members: { alice: { signature: { text: 'x'.repeat(121), updatedAt: okAt } } } }),
+      JSON.stringify({ version: 1, members: { alice: { signature: { text: 'a\u2028b', updatedAt: okAt } } } }),
+      JSON.stringify({ version: 1, members: { alice: { status: { state: 'busy', note: 'a\nb', updatedAt: okAt, expiresAt: future } } } }),
+      JSON.stringify({ version: 1, members: { alice: { status: { state: 'busy', note: '   ', updatedAt: okAt, expiresAt: future } } } }),
+      JSON.stringify({ version: 1, members: { alice: { status: { state: 'busy', note: 'n'.repeat(81), updatedAt: okAt, expiresAt: future } } } }),
     ]
     for (const raw of bad) {
       fs.writeFileSync(p, raw)
+      const r0 = env.pr(['show', '--as', 'alice'])
+      assert.equal(r0.code, 1, 'show must reject bad state: ' + raw)
+      assert.equal(fs.readFileSync(p, 'utf8'), raw, 'show must not modify bad state: ' + raw)
       const r1 = env.pr(['set', 'busy', '--as', 'alice'])
       assert.equal(r1.code, 1, raw + ' | ' + r1.out)
       assert.equal(fs.readFileSync(p, 'utf8'), raw, 'set must not overwrite bad state: ' + raw)

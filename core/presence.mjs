@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_ROOT, WECHAT_DATA } from './paths.mjs';
-import { COLLAB_DIR, ROOMS_PATH, MESSAGES_PATH } from './transport.mjs';
+import { COLLAB_DIR, ROOMS_PATH, MESSAGES_PATH, accountTransport } from './transport.mjs';
 import { acquireLock, releaseLock } from './lock.mjs';
 
 export const PRESENCE_DIR = path.join(DATA_ROOT, 'presence');
@@ -58,6 +58,15 @@ function emptyStore() { return { version: 1, members: {} }; }
 
 function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
 
+// 已存文本与写入共用同一套单行/限长规则（旧数据也校验：多行、空白、超长、行分隔符都不接受）
+function storedSingleLineOk(value, max) {
+  if (typeof value !== 'string') return false;
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value)) return false;
+  const t = value.trim();
+  if (!t || t !== value) return false;
+  return Array.from(t).length <= max;
+}
+
 // 坏数据拒写保原件：版本必须 1；members 必须是对象；每条记录/status/signature 结构合法才继续。
 export function validatePresenceStore(store) {
   if (!isPlainObject(store)) throw new Error('成员状态文件格式不对（顶层必须是对象）：' + PRESENCE_STORE_PATH);
@@ -71,12 +80,12 @@ export function validatePresenceStore(store) {
       if (!STATUS_STATES.includes(st.state)) throw new Error('成员状态文件记录格式不对（members.' + id + '.status.state 不合法）：' + PRESENCE_STORE_PATH);
       if (typeof st.updatedAt !== 'string' || finiteOrNull(st.updatedAt) === null) throw new Error('成员状态文件记录格式不对（members.' + id + '.status.updatedAt 不合法）：' + PRESENCE_STORE_PATH);
       if (typeof st.expiresAt !== 'string' || finiteOrNull(st.expiresAt) === null) throw new Error('成员状态文件记录格式不对（members.' + id + '.status.expiresAt 不合法）：' + PRESENCE_STORE_PATH);
-      if (st.note !== null && st.note !== undefined && typeof st.note !== 'string') throw new Error('成员状态文件记录格式不对（members.' + id + '.status.note 必须是字符串或 null）：' + PRESENCE_STORE_PATH);
+      if (st.note !== null && st.note !== undefined && !storedSingleLineOk(st.note, NOTE_MAX)) throw new Error('成员状态文件记录格式不对（members.' + id + '.status.note 不合法：必须单行、非空白、≤' + NOTE_MAX + ' 字且无首尾空白）：' + PRESENCE_STORE_PATH);
     }
     if (Object.prototype.hasOwnProperty.call(rec, 'signature')) {
       const sg = rec.signature;
       if (!isPlainObject(sg)) throw new Error('成员状态文件记录格式不对（members.' + id + '.signature 必须是对象）：' + PRESENCE_STORE_PATH);
-      if (typeof sg.text !== 'string' || !sg.text) throw new Error('成员状态文件记录格式不对（members.' + id + '.signature.text 必须是非空字符串）：' + PRESENCE_STORE_PATH);
+      if (!storedSingleLineOk(sg.text, SIGNATURE_MAX)) throw new Error('成员状态文件记录格式不对（members.' + id + '.signature.text 不合法：必须单行、非空白、≤' + SIGNATURE_MAX + ' 字且无首尾空白）：' + PRESENCE_STORE_PATH);
       if (typeof sg.updatedAt !== 'string' || finiteOrNull(sg.updatedAt) === null) throw new Error('成员状态文件记录格式不对（members.' + id + '.signature.updatedAt 不合法）：' + PRESENCE_STORE_PATH);
     }
   }
@@ -219,15 +228,18 @@ function resolveMemberAccount(member, members) {
   if (!member || typeof member !== 'object') return null;
   const kind = member.kind;
   if (kind === 'session') {
+    // session 只在 DSH 候选账号中解析（显式 transport.kind=dsh，或没配 transport 但有 workspace = 默认 DSH）；
+    // 不匹配桥账号，避免同目录跨桥误授权。
+    const dsh = members.filter((a) => { const t = accountTransport(a); return !!t && t.kind === 'dsh'; });
     const sid = typeof member.sessionId === 'string' ? member.sessionId.trim() : '';
     if (sid) {
-      const bySid = members.filter((a) => typeof a.sessionId === 'string' && a.sessionId.trim() === sid);
+      const bySid = dsh.filter((a) => typeof a.sessionId === 'string' && a.sessionId.trim() === sid);
       if (bySid.length > 1) return null; // 强标识冲突：不授权
       if (bySid.length === 1) return bySid[0];
     }
     const cwd = typeof member.cwd === 'string' ? member.cwd.trim() : '';
     if (cwd) {
-      const byWs = members.filter((a) => typeof a.workspace === 'string' && a.workspace.trim() && normPath(a.workspace) === normPath(cwd));
+      const byWs = dsh.filter((a) => typeof a.workspace === 'string' && a.workspace.trim() && normPath(a.workspace) === normPath(cwd));
       if (byWs.length > 1) return null; // 工作区歧义：不授权
       if (byWs.length === 1) {
         const acc = byWs[0];
@@ -239,18 +251,14 @@ function resolveMemberAccount(member, members) {
     return null;
   }
   if (kind === 'codex' || kind === 'qwen' || kind === 'antigravity') {
+    // 桥只认唯一 kind+target；显式目标不符不回落，也不按工作区猜测（防止同目录跨桥/跨 target 误授权）。
     const target = String(member.target || 'primary');
     const byTarget = members.filter((a) => {
-      const t = a.transport && typeof a.transport === 'object' ? a.transport : {};
-      return t.kind === kind && String(t.target || 'primary') === target;
+      const t = accountTransport(a);
+      return !!t && t.kind === kind && String(t.target || 'primary') === target;
     });
     if (byTarget.length > 1) return null; // kind+target 冲突：不授权
     if (byTarget.length === 1) return byTarget[0];
-    const cwd = typeof member.cwd === 'string' ? member.cwd.trim() : '';
-    if (cwd) {
-      const byWs = members.filter((a) => typeof a.workspace === 'string' && a.workspace.trim() && normPath(a.workspace) === normPath(cwd));
-      if (byWs.length === 1) return byWs[0];
-    }
     return null;
   }
   return null;
@@ -283,21 +291,19 @@ function loadGroupRooms(accounts) {
     if (!isGroupRoomId(id)) continue;
     const list = [];
     const seen = new Set();
+    // 发言人按房间内唯一身份解析：alias/label 归一化后，一个名字命中多个身份 → 记为 null（归属不明，不算给任何人）。
+    // 未映射到账号的房间成员也保留其名字并记为 null：不能在过滤后让同名 from 变成唯一。
+    const senderByName = new Map();
     for (const m of (Array.isArray(room.members) ? room.members : [])) {
       const acc = resolveMemberAccount(m, members);
+      const alias = m && typeof m.alias === 'string' ? m.alias.trim() : '';
+      const label = m && typeof m.label === 'string' ? m.label.trim() : '';
+      const ownerId = acc ? acc.id : null;
+      if (alias) addSenderName(senderByName, alias, ownerId);
+      if (label && label.toLowerCase() !== alias.toLowerCase()) addSenderName(senderByName, label, ownerId);
       if (!acc || seen.has(acc.id)) continue;
       seen.add(acc.id);
-      list.push({
-        accountId: acc.id,
-        alias: m && typeof m.alias === 'string' ? m.alias.trim() : '',
-        label: m && typeof m.label === 'string' ? m.label.trim() : '',
-      });
-    }
-    // 发言人按房间内唯一身份解析：alias/label 归一化后，一个名字命中多个成员 → 记为 null（归属不明，不算给任何人）
-    const senderByName = new Map();
-    for (const mm of list) {
-      if (mm.alias) addSenderName(senderByName, mm.alias, mm.accountId);
-      if (mm.label && mm.label.toLowerCase() !== mm.alias.toLowerCase()) addSenderName(senderByName, mm.label, mm.accountId);
+      list.push({ accountId: acc.id, alias, label });
     }
     out.push({ id, memberIds: new Set(list.map((x) => x.accountId)), senderByName });
   }
@@ -322,25 +328,40 @@ function groupLastSpokeMs(target, caller, visibility, rooms, messages) {
   }
   return max;
 }
-function maxAtInJsonl(file) {
-  let max = null;
-  for (const m of readJsonl(file)) {
+// 私聊时间：一次扫描所有 pair 文件，按每行完整的 from/to id 聚合给双方（不按文件名 '--' 拆分猜成员）。
+// 缺参与方、自己发给自己、参与方不是已知账号、时间非法的行都不归属。
+function scanPrivateLast(accounts) {
+  const known = new Set();
+  for (const a of (Array.isArray(accounts) ? accounts : [])) if (a && typeof a.id === 'string' && a.id) known.add(a.id);
+  const map = new Map();
+  const validPair = (m) => {
+    const from = typeof m.from === 'string' ? m.from.trim() : '';
+    const to = typeof m.to === 'string' ? m.to.trim() : '';
+    if (!from || !to || from === to) return null;
+    if (!known.has(from) || !known.has(to)) return null;
     const ms = finiteOrNull(m.at);
-    if (ms !== null && (max === null || ms > max)) max = ms;
-  }
-  return max;
-}
-function privateLastMs(accountId) {
-  let max = maxAtInJsonl(path.join(DM_DIR, accountId + '.jsonl'));
+    if (ms === null) return null;
+    return { from, to, ms };
+  };
+  const bump = (id, ms) => { const cur = map.get(id); if (cur === undefined || ms > cur) map.set(id, ms); };
   let files = [];
   try { files = fs.readdirSync(PAIRS_DIR).filter((f) => f.endsWith('.jsonl')); } catch { }
   for (const f of files) {
-    const parts = f.slice(0, -6).split('--');
-    if (!parts.includes(accountId)) continue;
-    const t = maxAtInJsonl(path.join(PAIRS_DIR, f));
-    if (t !== null && (max === null || t > max)) max = t;
+    for (const m of readJsonl(path.join(PAIRS_DIR, f))) {
+      const p = validPair(m);
+      if (!p) continue;
+      bump(p.from, p.ms); bump(p.to, p.ms);
+    }
   }
-  return max;
+  // 与 owner 的私聊文件：文件名就是完整账号 id；仍要求行里的 from/to 明确包含该账号。
+  for (const id of known) {
+    for (const m of readJsonl(path.join(DM_DIR, id + '.jsonl'))) {
+      const p = validPair(m);
+      if (!p || (p.from !== id && p.to !== id)) continue;
+      bump(id, p.ms);
+    }
+  }
+  return map;
 }
 const DELIVERY_MESSAGES = {
   ok: '已投递（有消费回执）',
@@ -400,6 +421,8 @@ export function buildPresenceReport(accounts, caller, targetAccounts, nowMs = Da
   const rooms = loadGroupRooms(accounts);
   const messages = readJsonl(MESSAGES_PATH);
   const members = Array.isArray(targetAccounts) ? targetAccounts : [];
+  let privateTimes = null;
+  const getPrivateLast = () => { if (!privateTimes) privateTimes = scanPrivateLast(accounts); return privateTimes; };
   const out = [];
   for (const target of members) {
     const rec = store.members[target.id] && typeof store.members[target.id] === 'object' ? store.members[target.id] : null;
@@ -407,8 +430,8 @@ export function buildPresenceReport(accounts, caller, targetAccounts, nowMs = Da
     const groupMs = groupLastSpokeMs(target, caller, visibility, rooms, messages);
     const communication = { groupLastSpoke: groupMs !== null ? { at: iso(groupMs), source: SOURCE_GROUP } : null };
     if (visibility !== 'public') {
-      const pm = privateLastMs(target.id);
-      communication.privateLastMessage = pm !== null ? { at: iso(pm), source: SOURCE_DM } : null;
+      const pm = getPrivateLast().get(target.id);
+      communication.privateLastMessage = pm !== undefined ? { at: iso(pm), source: SOURCE_DM } : null;
       communication.lastDelivery = lastDeliveryTo(target.id);
     }
     out.push({
