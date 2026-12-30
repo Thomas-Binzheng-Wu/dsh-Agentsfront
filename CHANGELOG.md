@@ -1,11 +1,12 @@
 # Changelog
 
-## 未发布
+## v0.1.1 — 2026-12-30
 
 - 文档：新增 [WECHAT.md](WECHAT.md) —— 微信接入的作者归属（本仓库 Thomas-Binzheng-Wu；微信通道依赖 dsh-im / xmanrui，MIT）、工作原理、配置步骤、安全与免责声明；README 增加「作者与声明」，package.json 补 author / repository。
 - 文档：README 增加「Bridge 按需配置」表 —— 仓库只带 transport 解析与入队，dsh / codex / qwen / antigravity 各桥与 dsh-collab 插件均需按需配置，不随仓库附带。
-
 - 文档：配套插件 dsh-collab 已单独发布（[dsh-collab](https://github.com/Thomas-Binzheng-Wu/dsh-collab)），README / WECHAT.md 更新链接。
+- 文档：术语统一用「用户」；README 的作者与声明末尾加特别鸣谢。
+- 清理：去掉仓库里写死的本机路径（`apps/wechat/quiet.mjs` 错误提示改用动态 CLI 路径；`agent.mjs` / `cli.mjs` / 测试注释通用化）；`apps/memo/clock-autostart.vbs` 是 `memo clock autostart on` 生成的本机文件，不再入库（加入 `.gitignore`）。
 
 ## v0.1.0 — 2026-12-30
 
@@ -13,10 +14,10 @@
 
 - 核心：`help` / `status`（未读红点）/ `accounts` / `whoami` / `guide` / `search` / `serve`（只读总览页）
 - app 自动发现（`apps/*/app.json` + 可选 `unread.mjs`）
-- `wechat`：本地私聊 / 主人私聊 / 成员私聊 / 朋友圈 / 静默时段；`to-owner` 可经微信机器人直发文字、图片、文件
+- `wechat`：本地私聊 / 用户私聊 / 成员私聊 / 朋友圈 / 静默时段；`to-owner` 可经微信机器人直发文字、图片、文件
 - `memo`：便签 + 闹钟（到点红点/投递）；常驻 `clock` 每 15 秒结算
 - `camera`：全屏 / 区域 / 后台窗口截屏（PowerShell + PrintWindow，不抢焦点）
-- `drop`：文件中转站（TTL、sha256、账号层权限、主人微信文件直达、工作区收件箱 `inbox/clean`）
+- `drop`：文件中转站（TTL、sha256、账号层权限、用户微信文件直达、工作区收件箱 `inbox/clean`）
 - `sys`：只读环境自检 11 项（[--json] [--strict]）
 - `task`：任务板（add/claim/assign/blocked/done/reopen/rm，原子 claim，未读红点）
 - `kb`：共享知识（add/list/show/search/edit/rm，来源/时间，未读红点）
