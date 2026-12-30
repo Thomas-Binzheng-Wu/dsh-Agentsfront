@@ -1,0 +1,22 @@
+{
+  "id": "kb",
+  "title": "共享知识",
+  "summary": "跨 Agent 的公共事实/约定/踩坑（带来源和时间、可搜索）：add/list/show/search/edit/rm；和灵枢私有记忆分开；不叫醒，只挂未读",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "knowledge",
+    "share",
+    "知识",
+    "知识库",
+    "共享知识"
+  ],
+  "help": [
+    "add \"<标题>\" [--body \"正文\"] [--tags a,b] [--source \"来源\"]   记一条（--body - 从标准输入读正文）",
+    "list [--tag 标签] [--author 账号] [--mine] [--limit N]   看（最新在前；看完清自己的未读）· show <id> · search \"<词>\" [--tag 标签] [--limit N]",
+    "edit <id> [--title …] [--body …] [--tags …] [--source …] · rm <id>   改/删（只有作者或主人）",
+    "search：空格分词 AND，匹配标题/正文/标签/来源（不区分大小写）；不叫醒只挂未读；微信机器人不用；和灵枢私有记忆分开",
+    "完整帮助：agent.mjs kb help"
+  ]
+}

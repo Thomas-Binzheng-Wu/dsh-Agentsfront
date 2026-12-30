@@ -1,0 +1,237 @@
+// core/transport.mjs —— 怎么“叫醒”一个账号：dsh 会话 / codex 线程；走 dsh-collab 的 inbox。
+// 微信 app 只是第一个用它的人；以后新 app 要叫人，也走这里。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { normPath } from './accounts.mjs';
+import { acquireLock, releaseLock } from './lock.mjs';
+import { DATA_ROOT } from './paths.mjs';
+
+// 2026-12-28（白龙审查 P2-8）：数据根被临时替换（AGENTS_FRONT_DATA）时，collab 队列也默认跟着数据根走，
+// 避免单改数据根的测试误投真实 inbox；要真的投共享 collab 时显式设 AGENTS_FRONT_COLLAB_DIR。
+export const COLLAB_DIR = process.env.AGENTS_FRONT_COLLAB_DIR
+  ? path.resolve(process.env.AGENTS_FRONT_COLLAB_DIR)
+  : (process.env.AGENTS_FRONT_DATA ? path.join(DATA_ROOT, 'collab') : path.join(os.homedir(), '.dsh', 'collab'));
+export const INBOX_PATH = path.join(COLLAB_DIR, 'inbox.jsonl');
+export const ROOMS_PATH = path.join(COLLAB_DIR, 'rooms.json');
+export const MESSAGES_PATH = path.join(COLLAB_DIR, 'messages.jsonl');
+export const OWNER_TO_ROOM_PREFIX = 'owner-to-';
+
+const DSH_HOME = path.join(os.homedir(), '.dsh');
+const WORKSPACE_STORAGE = path.join(DSH_HOME, 'storages', 'workspace.json');
+const PROJ_CACHE_DIR = path.join(DSH_HOME, 'storages', 'session_projcache', 'sessions');
+const SESSIONS_DIR = path.join(DSH_HOME, 'sessions');
+
+// 工作区 → 它的 sessionIds（读 ~/.dsh/storages/workspace.json）
+export function workspaceSessionIds(workspacePath) {
+  let st;
+  try { st = JSON.parse(fs.readFileSync(WORKSPACE_STORAGE, 'utf8')); } catch { return null; }
+  const tables = (st && st.tables) || {};
+  const envs = tables.environments || {};
+  const want = normPath(workspacePath);
+  for (const ws of Object.values(tables.workspaces || {})) {
+    const env = envs[ws.defaultEnvironmentId];
+    const p = env && env.resources && env.resources[0] && env.resources[0].path;
+    if (p && normPath(p) === want) return Array.isArray(ws.sessionIds) ? ws.sessionIds.slice() : [];
+  }
+  return null;
+}
+
+// 会话最近活跃时间 = 投影缓存 / 转录文件 mtime 的较大者
+export function sessionActivity(sessionId) {
+  let t = 0;
+  try { t = Math.max(t, fs.statSync(path.join(PROJ_CACHE_DIR, sessionId + '.json')).mtimeMs); } catch { }
+  try {
+    for (const d of fs.readdirSync(SESSIONS_DIR)) {
+      const f = path.join(SESSIONS_DIR, d, sessionId, 'session.v4.jsonl.zstd');
+      try { t = Math.max(t, fs.statSync(f).mtimeMs); } catch { }
+    }
+  } catch { }
+  return t;
+}
+
+// 「一个工作区一个号」：优先投 accounts.json 里锁定的主会话 sessionId；
+// 没锁时才回退到「这个工作区里最近活跃的会话」。
+export function resolveAccountSession(account) {
+  if (account.sessionId) {
+    const pinned = String(account.sessionId);
+    const ids = account.workspace ? workspaceSessionIds(account.workspace) : null;
+    if (ids && !ids.includes(pinned)) {
+      return { error: account.nickname + ' 锁定的主会话 ' + pinned + ' 不在工作区 ' + account.workspace + ' 的会话表里（改 accounts.json 的 sessionId，或换主会话）。' };
+    }
+    return { sessionId: pinned, at: 0, pinned: true };
+  }
+  if (!account.workspace) return { error: account.nickname + ' 没有配工作区（accounts.json 里 workspace 为空），送不到。' };
+  const ids = workspaceSessionIds(account.workspace);
+  if (ids === null) return { error: 'workspace.json 里找不到工作区 ' + account.workspace + '（' + WORKSPACE_STORAGE + '）。' };
+  const list = ids.map((sid) => ({ sid, at: sessionActivity(sid) })).filter((x) => x.at > 0);
+  if (!list.length) return { error: account.nickname + ' 的工作区（' + account.workspace + '）里没找到会话。' };
+  list.sort((a, b) => b.at - a.at);
+  return { sessionId: list[0].sid, at: list[0].at };
+}
+
+// transport：账号怎么被叫醒。dsh = DSH 会话（工作区里最近活跃的）；codex = Codex 线程；qwen = Qwen Code CLI 桥（均为 dsh-collab 里的桥）
+export function accountTransport(account) {
+  const t = account && account.transport;
+  if (t && t.kind) return t;
+  if (account && account.workspace) return { kind: 'dsh' };
+  return null;
+}
+
+export function readCodexConfig() {
+  try { return JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, 'codex.json'), 'utf8')); } catch { return null; }
+}
+
+export function readQwenConfig() {
+  try { return JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, 'qwen.json'), 'utf8')); } catch { return null; }
+}
+export function readAntigravityConfig() {
+  try { return JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, 'antigravity.json'), 'utf8')); } catch { return null; }
+}
+
+// 解析投递目标；返回 { kind, member, desc } 或 { error }
+export function resolveDeliveryTarget(account) {
+  const t = accountTransport(account);
+  if (!t) return { error: account.nickname + ' 还没有配置投递方式（accounts.json 里没有 transport，也没有 workspace），送不到。' };
+  if (t.kind === 'dsh') {
+    const r = resolveAccountSession(account);
+    if (r.error) return { error: r.error };
+    return {
+      kind: 'dsh',
+      member: { kind: 'session', sessionId: r.sessionId, label: account.nickname, cwd: account.workspace, alias: account.nickname },
+      desc: r.pinned ? ('DSH 主会话 ' + r.sessionId + '（accounts.json 锁定）') : ('DSH 会话 ' + r.sessionId + '（' + account.workspace + ' 里最近活跃的会话）'),
+    };
+  }
+  if (t.kind === 'codex') {
+    const target = t.target || 'primary';
+    const cfg = readCodexConfig();
+    if (!cfg) return { error: '读不了 Codex 桥的配置：' + path.join(COLLAB_DIR, 'codex.json') };
+    if (cfg.enabled === false) return { error: 'dsh-collab 的 Codex 桥没开（codex.json enabled=false），' + account.nickname + ' 收不到。' };
+    const ct = cfg.targets && cfg.targets[target];
+    if (!ct || !ct.threadId) return { error: 'codex.json 里没有 target "' + target + '" 的 threadId，' + account.nickname + ' 收不到。' };
+    if (t.thread && String(t.thread).toLowerCase() !== String(ct.threadId).toLowerCase()) {
+      return { error: account.nickname + ' 在 accounts.json 里写的线程是 ' + t.thread + '，但 codex.json 的 ' + target + ' 是 ' + ct.threadId + '——两边要一致。' };
+    }
+    return {
+      kind: 'codex',
+      member: { kind: 'codex', alias: account.nickname, label: account.nickname, target },
+      desc: 'Codex 线程 ' + ct.threadId + '（codex.json target ' + target + '）',
+    };
+  }
+  if (t.kind === 'qwen') {
+    const target = t.target || 'primary';
+    const cfg = readQwenConfig();
+    if (!cfg) return { error: '读不了 Qwen 桥的配置：' + path.join(COLLAB_DIR, 'qwen.json') };
+    if (cfg.enabled !== true) return { error: 'dsh-collab 的 Qwen 桥没开（qwen.json 的 enabled 不是 true），' + account.nickname + ' 收不到。' };
+    const qt = cfg.targets && cfg.targets[target];
+    if (!qt) return { error: 'qwen.json 里没有 target "' + target + '" 的配置，' + account.nickname + ' 收不到。' };
+    return {
+      kind: 'qwen',
+      member: { kind: 'qwen', alias: account.nickname, label: account.nickname, target },
+      desc: 'Qwen Code 会话（qwen.json target ' + target + ' · ' + (qt.model || '默认模型') + '）',
+    };
+  }
+  if (t.kind === 'antigravity') {
+    const target = t.target || 'primary';
+    const cfg = readAntigravityConfig();
+    if (!cfg) return { error: '读不了 Antigravity 桥的配置：' + path.join(COLLAB_DIR, 'antigravity.json') };
+    if (cfg.enabled !== true) return { error: 'dsh-collab 的 Antigravity 桥没开（antigravity.json 的 enabled 不是 true），' + account.nickname + ' 收不到。' };
+    const gt = cfg.targets && cfg.targets[target];
+    if (!gt) return { error: 'antigravity.json 里没有 target "' + target + '" 的配置，' + account.nickname + ' 收不到。' };
+    return {
+      kind: 'antigravity',
+      member: { kind: 'antigravity', alias: account.nickname, label: account.nickname, target },
+      desc: 'Antigravity CLI 会话（antigravity.json target ' + target + ' · ' + (gt.model || '默认模型') + '）',
+    };
+  }
+  return { error: '不认识的 transport："' + t.kind + '"（目前支持 dsh / codex / qwen / antigravity）。' };
+}
+
+// 每个账号一个只有它自己的 dsh-collab 房间（room id = owner-to-<id>，名字「私聊」；
+// 名字沿用历史，别的 app 也复用同一投递房间）。每次发送时把成员更新成当前投递目标。
+// 2026-12-28（白龙审查 P2-7）：改成抛错（不再 process.exit，调用方/常驻闹钟能捕捉并继续），
+// 写入前比对原文件是否被别的写方改过（乐观并发）；格式不对直接拒绝，不拿空数组覆盖。
+export function ensureOwnerToRoom(account, member) {
+  const roomId = OWNER_TO_ROOM_PREFIX + account.id;
+  // 2026-12-28 第二轮复核：所有（本项目）房间写入共用 rooms.lock 队列锁，比对-替换窗口不再裸奔。
+  const token = acquireLock(path.join(COLLAB_DIR, 'rooms.lock'), 5000);
+  if (!token) throw new Error('群聊房间表被占用（rooms.lock 5 秒没拿到）；稍后再试。');
+  try {
+    return ensureOwnerToRoomLocked(account, member, roomId);
+  } finally { releaseLock(path.join(COLLAB_DIR, 'rooms.lock'), token); }
+}
+
+function ensureOwnerToRoomLocked(account, member, roomId) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let raw, rooms;
+    try {
+      raw = fs.readFileSync(ROOMS_PATH, 'utf8');
+      rooms = JSON.parse(raw);
+    } catch (e) {
+      throw new Error('读不了群聊房间表：' + ROOMS_PATH + '（' + (e && e.message ? e.message : e) + '）');
+    }
+    if (!rooms || typeof rooms !== 'object' || !Array.isArray(rooms.rooms)) {
+      throw new Error('群聊房间表格式不对（rooms 不是数组）：' + ROOMS_PATH);
+    }
+    let room = rooms.rooms.find((r) => r && r.id === roomId);
+    if (!room) {
+      room = { id: roomId, name: '私聊', members: [member] };
+      rooms.rooms.push(room);
+    } else {
+      if (typeof room !== 'object') throw new Error('群聊房间表格式不对（房间条目不是对象）：' + ROOMS_PATH);
+      room.name = '私聊';
+      room.members = [member];
+    }
+    const tmp = ROOMS_PATH + '.transport-' + process.pid + '-' + attempt + '-' + Math.random().toString(36).slice(2, 6);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(rooms, null, 2));
+      let nowRaw = null;
+      try { nowRaw = fs.readFileSync(ROOMS_PATH, 'utf8'); } catch { nowRaw = null; }
+      if (nowRaw !== raw) { try { fs.unlinkSync(tmp); } catch { } continue; }
+      fs.renameSync(tmp, ROOMS_PATH);
+      return { roomId };
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { }
+      throw new Error('写不了群聊房间表：' + ROOMS_PATH + '（' + (e && e.message ? e.message : e) + '）');
+    }
+  }
+  throw new Error('群聊房间表并发更新冲突（重试 5 次失败）；稍后再试。');
+}
+
+export function inboxHas(id) {
+  try { return fs.readFileSync(INBOX_PATH, 'utf8').includes(id); } catch { return false; }
+}
+export async function waitDrained(id, timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (!inboxHas(id)) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return !inboxHas(id);
+}
+export function collabLineCount() {
+  try { return fs.readFileSync(MESSAGES_PATH, 'utf8').split('\n').filter(Boolean).length; } catch { return 0; }
+}
+export function newDispatchFailures(since) {
+  try {
+    const lines = fs.readFileSync(MESSAGES_PATH, 'utf8').split('\n').filter(Boolean).slice(since);
+    const out = [];
+    for (const l of lines) {
+      try { const m = JSON.parse(l); if (m && m.from === '系统' && String(m.text || '').startsWith('没送到')) out.push(String(m.text)); } catch { }
+    }
+    return out;
+  } catch { return []; }
+}
+// 收件箱被取走 → 稍等 dispatch 落地，把 dsh-collab 的「没送到」也报出来（如 Codex 桥限流）
+export async function finishDelivery(entryId, before, okLine) {
+  const drained = await waitDrained(entryId, 4500);
+  if (!drained) {
+    console.log('  ⚠ 4.5 秒内没被取走：dsh-collab 插件可能没在跑，或没装。消息还在 inbox.jsonl 里，插件起来后 10 分钟内会补投。');
+    return { drained: false, failures: [] };
+  }
+  console.log(okLine);
+  await new Promise((r) => setTimeout(r, 1200));
+  const failures = newDispatchFailures(before);
+  for (const t of failures) console.log('  ⚠ ' + t);
+  return { drained: true, failures };
+}

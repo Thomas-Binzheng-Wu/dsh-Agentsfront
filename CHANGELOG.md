@@ -1,0 +1,17 @@
+# Changelog
+
+## v0.1.0 — 2026-12-30
+
+首个公开/可分发版本。
+
+- 核心：`help` / `status`（未读红点）/ `accounts` / `whoami` / `guide` / `search` / `serve`（只读总览页）
+- app 自动发现（`apps/*/app.json` + 可选 `unread.mjs`）
+- `wechat`：本地私聊 / 主人私聊 / 成员私聊 / 朋友圈 / 静默时段；`to-owner` 可经微信机器人直发文字、图片、文件
+- `memo`：便签 + 闹钟（到点红点/投递）；常驻 `clock` 每 15 秒结算
+- `camera`：全屏 / 区域 / 后台窗口截屏（PowerShell + PrintWindow，不抢焦点）
+- `drop`：文件中转站（TTL、sha256、账号层权限、主人微信文件直达、工作区收件箱 `inbox/clean`）
+- `sys`：只读环境自检 11 项（[--json] [--strict]）
+- `task`：任务板（add/claim/assign/blocked/done/reopen/rm，原子 claim，未读红点）
+- `kb`：共享知识（add/list/show/search/edit/rm，来源/时间，未读红点）
+- 并发：`core/lock.mjs` 稳定目录锁；数据临时文件 + rename 原子替换
+- 测试：`npm test`（25 项，隔离 `AGENTS_FRONT_DATA`）

@@ -1,0 +1,22 @@
+{
+  "id": "drop",
+  "title": "文件中转站",
+  "summary": "本地文件中转：Agent 之间 / 递给主人（主人可直收微信文件）；取件路径带账号权限、过期自动清理；工作区收件箱附件可查/可清",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "files",
+    "文件",
+    "文件中转"
+  ],
+  "help": [
+    "put <文件> [--to 账号[,账号…]]… [--ttl 7d] [--note \"备注\"] [--name 下载名]   存入 → 取件路径 drop:<id>",
+    "send <账号> <文件> [...]           存入并发给某人（只亮未读红点，不叫醒；收件人含 owner 时把文件发到主人微信）",
+    "list · show <取件路径> · get <取件路径> [--out <路径>] [--force] · deliver <取件路径> [--urgent] · rm <取件路径> · gc [--dry-run]",
+    "deliver 把已存好的 drop 再发到主人微信（收件人须含主人）。--no-wechat 跳过微信发送；--urgent 静默时段也立即发。",
+    "默认 7 天过期（1m–30d）、单文件 ≤100MB；只有上传者/收件人/主人能看；get 默认复制到自己工作区 .agentsfront\\inbox-files\\",
+    "inbox [--json] · clean [--older-than 30d] [--dry-run] [--json]   看/清理自己工作区 .agentsfront 的 inbox-files、inbox-images 旧附件（只删普通文件，不递归）",
+    "完整帮助：agent.mjs drop help"
+  ]
+}

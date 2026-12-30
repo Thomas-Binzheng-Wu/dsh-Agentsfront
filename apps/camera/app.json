@@ -1,0 +1,20 @@
+{
+  "id": "camera",
+  "title": "相机",
+  "summary": "给 Agent 用的截屏：全屏 / 自选区域 / 后台截窗口（不切屏、不抢焦点）",
+  "entry": "cli.mjs",
+  "default": false,
+  "aliases": [
+    "shot",
+    "screenshot",
+    "截屏",
+    "相机"
+  ],
+  "help": [
+    "（默认全屏）· --region x,y,w,h · --window \"<标题关键字>\" · --hwnd <句柄> · --active   截图存 PNG，stdout 返回路径",
+    "list-windows [--json]         列出可见窗口：hwnd / 位置大小 / 进程 / 标题（给 --window / --region 选目标）",
+    "--out <file.png> · --json     指定输出文件 / 只输出 JSON",
+    "不弹窗、不抢焦点、不激活窗口、不还原最小化窗口（窗口截图用 PrintWindow 后台重绘；最小化的窗口会报错）",
+    "完整帮助：agent.mjs camera help"
+  ]
+}

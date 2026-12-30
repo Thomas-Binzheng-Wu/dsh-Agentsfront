@@ -1,0 +1,21 @@
+{
+  "id": "memo",
+  "title": "备忘录",
+  "summary": "便签 + 闹钟：记下来，到点亮红点，或叫醒指定账号",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "note",
+    "notes",
+    "便签"
+  ],
+  "help": [
+    "add \"<正文>\" [--at \"YYYY-MM-DD HH:mm\" | --in 30m] [--to 账号]  记一条（带时间=闹钟）",
+    "list [--all] [--json] · show <编号> · done <编号> · rm <编号> · retry <编号>  看 / 查看 / 完成 / 删除 / 重投（排队中/已成功不重发）",
+    "投递状态：已入队 → 已分发（回执 ok 或本地 dispatched，成功即终态）/ 投递失败（当前 attempt；5 分钟后新 attempt 重试，需仍在 30 分钟窗口内）/ 结果未知（不自动重投）/ 结果不确定（中断无证据，可 memo retry）",
+    "tick [--dry-run] [--json]          预览按调用者过滤；真结算只给主人（--as owner）；clock 每 15 秒自动跑",
+    "clock status|start|stop|autostart  常驻闹钟：隐藏窗口；autostart on|off 登录自启（只写/删本工具值；同名异值/查询失败拒绝；vbs 内容校验；回读成功才写 autoStart:true；缺失/坏按暂停；off 暂停自动拉起；当前 off）；memo 命令发现没在跑会自动拉起（开关为 true 时）",
+    "完整帮助：agent.mjs memo help"
+  ]
+}

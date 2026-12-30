@@ -1,0 +1,19 @@
+{
+  "id": "sys",
+  "title": "环境自检",
+  "summary": "只读体检：DSH/clock/dsh-collab(inbox·回执)/桥/微信/静默队列/锁/磁盘/数据占用",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "doctor",
+    "selfcheck",
+    "自检",
+    "体检"
+  ],
+  "help": [
+    "sys [--json] [--strict]  只读体检：DSH 进程 / 前端数据根 / 闹钟 clock / dsh-collab 积压与回执 / qwen·codex 桥 / 微信 pin+state / 静默队列 / 锁 / 磁盘 / 数据占用",
+    "默认只在有 fail 时退出码 1；--strict 有 warn 或 fail 就 1；--json 机器可读；不写文件、不叫醒、不发消息",
+    "完整帮助：agent.mjs sys help"
+  ]
+}
