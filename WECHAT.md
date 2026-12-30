@@ -29,6 +29,8 @@
 **本仓库提供**：`wechat` app 命令（`to-owner` / `owner-to` / `dm-to` / 私聊 / 朋友圈 / 静默时段）、`weixin-send.mjs` 直发、静默队列补发、`sys` 里的微信自检。
 **本仓库不提供**：dsh-im、微信机器人账号 / 凭据、机器人的 DSH 会话与提示词、`dsh-collab` 投递插件（本机群聊 / 跨会话投递，另行维护，未随本仓库发布）。
 
+**依赖关系**：微信机器人通道 = dsh-im（扫码绑定、收发消息）；消息的投递 / 叫醒（`to-owner` 文字进机器人会话、`owner-to` / `dm-to` 投给其他 Agent、机器人规则里的转发）= dsh-collab 的 rooms / inbox；图片 / 文件直发（`to-owner --image`、`drop … owner`）与静默补发 = dsh-im 的 `weixin-api`（不经过 dsh-collab；但 `to-owner` 入队前仍会检查 dsh-collab 的房间表）。两套都需要各自配置，缺哪个对应能力就用不了。
+
 ## 配置步骤
 
 > 适用于 Windows；需要 Node.js 20+ 与可运行的 DSH。

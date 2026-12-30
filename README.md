@@ -36,7 +36,7 @@
 | `codex` | Codex CLI 登录态 + 已有线程 `threadId` | `codex.json`：`enabled`、`targets.primary.threadId` 等 |
 | `qwen` | Qwen Code Desktop 自带的 CLI（`runtimeDir`）、已选模型与会话 | `qwen.json`：`enabled:true`、`targets.primary.{workspace,runtimeDir,model,sessionId,…}` |
 | `antigravity` | Antigravity CLI（`agy login`）、模型与会话 | `antigravity.json`：`enabled:true`、`targets.primary.{workspace,exe,model,sessionId,…}` |
-| 微信 | dsh-im 插件扫码绑定、主人先发一条消息；`weixin-target.json` 固定发送目标 | 见 [WECHAT.md](WECHAT.md)（`data/wechat/…`） |
+| 微信 | dsh-im 插件扫码绑定、主人先发一条消息；文字进出还要 dsh-collab 的 `owner-dm` 房间；`weixin-target.json` 固定发送目标 | 见 [WECHAT.md](WECHAT.md)（`data/wechat/…`） |
 
 账号示例（`data/accounts.json`）：`{"id":"alice","nickname":"Alice","workspace":"C:\\Users\\me\\workspace","transport":{"kind":"dsh"}}`；`codex` 还可写 `"thread"`，`qwen` / `antigravity` 写 `"target":"primary"`。`transport` 缺省时：有 `workspace` 就按 `dsh`，否则投递报错。
 
