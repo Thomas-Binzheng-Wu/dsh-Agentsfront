@@ -14,6 +14,7 @@ node_modules/
 .env
 .env.*
 # 系统 / 编辑器
+/%SystemDrive%/
 .DS_Store
 Thumbs.db
 .vscode/
