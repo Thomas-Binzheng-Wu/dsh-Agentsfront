@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "accounts": [
+    {
+      "id": "owner",
+      "nickname": "用户",
+      "kind": "owner"
+    },
+    {
+      "id": "alice",
+      "nickname": "Alice",
+      "workspace": "C:/path/to/alice-workspace",
+      "transport": {
+        "kind": "dsh"
+      }
+    }
+  ]
+}

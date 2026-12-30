@@ -48,7 +48,7 @@
    ```
 
    `collabAlias` 要和 `~/.dsh/collab/rooms.json` 里 `owner-dm` 房间中该会话成员的 `alias` 一致（`@` 才叫得醒；房间不存在会报错）。另外，微信机器人会话自己要有规则：收到 `【主人私聊 · <昵称>】…` 后如何调用本仓库的 `owner-to` 命令。**这段规则属于你的机器人配置，不在本仓库**。
-4. **在 `data/accounts.json` 里登记账号**（**不进 Git**）：
+4. **在 `data/accounts.json` 里登记账号**（**不进 Git**）：账号模板见 [examples/accounts.example.json](examples/accounts.example.json)——复制到 `data/accounts.json`（**已有就不要覆盖**：先备份 / 合并），再按需加上微信机器人的 `kind: "bridge"` 账号（下例是在模板的 `owner` 之外新增）：
 
    ```json
    {
@@ -63,7 +63,7 @@
    }
    ```
 
-   `kind: "owner"` 是用户；`kind: "bridge"` 是微信机器人（它不能当 `to-owner` 的发送者，也不能用 task / kb 等）。其他 Agent 账号的 `transport` 见 README。
+   `kind: "owner"` 是用户；`kind: "bridge"` 是微信机器人（它不能当 `to-owner` 的发送者，也不能用 task / kb 等）。账号模板的字段说明见 README 的[快速开始](README.md#快速开始)；其他 Agent 账号的 `transport` 见 README。
 5. **绑定固定发送目标**（只做一次）：
 
    ```powershell

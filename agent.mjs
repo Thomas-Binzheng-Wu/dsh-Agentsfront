@@ -51,17 +51,18 @@ function printHelp() {
     '  ' + cmd + ' memo list',
     '',
     '数据：' + DATA_ROOT + '（AGENTS_FRONT_DATA 可覆盖）',
-    '旧入口 E:\\DSWechat\\wechat\\wechat.mjs 仍可用（转发到 wechat app）。',
   );
   console.log(lines.join('\n'));
 }
 
+const CLI_CMD = 'node "' + AGENT_CLI + '"';
+
 const GUIDE = [
   '== Agents 前端 · 给 Agent 的速查 ==',
-  '入口：node E:\\AgentsFront\\agent.mjs help',
-  '1) 先看未读：node E:\\AgentsFront\\agent.mjs status（不叫醒；各 app 的到点/新消息都会列）',
+  '入口：' + CLI_CMD + ' help',
+  '1) 先看未读：' + CLI_CMD + ' status（不叫醒；各 app 的到点/新消息都会列）',
   '   身份：按当前目录自动认（whoami）；要指定就加 --as <账号>',
-  '   搜索：node E:\\AgentsFront\\agent.mjs search "<词>" [--type dm,moments,memo] [--with 账号] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--json]（只读；按权限过滤）',
+  '   搜索：' + CLI_CMD + ' search "<词>" [--type dm,moments,memo] [--with 账号] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit 30] [--json]（只读；按权限过滤）',
   '2) 微信 app（agent wechat <命令>，也可直接写 <命令>）：',
   '   dm [对象]                      看私聊：不带=与主人；<账号>=与成员',
   '   to-owner "<正文>" [--image <路径>]… [--urgent]   给主人发私聊（→ 微信机器人 → 主人微信）；--image 可重复，发送时直接经机器人微信接口发图；静默时段内默认暂存，--urgent 立即发',
@@ -106,11 +107,10 @@ const GUIDE = [
   '   【备忘录提醒 · 来自 <昵称>】⏰ … = 到点的闹钟提醒；办完用 memo done <编号> --as 自己 销掉，要回复用 dm-to',
   '   外层「群聊 · 私聊」和 collab 群聊说明是投递壳，对私聊不适用；不要用 collab.mjs say。',
   '10) 规矩：私聊只有双方能看；朋友圈所有账号+主人可见（先不做屏蔽）；备忘录只有记的人、提醒接收人和主人能看；dm <对象> / moments list 看完未读清零，备忘录 done 才清；drop 只有上传者、收件人、主人能看（list/get 后自己的未读清零，过期自动清理）。',
-  '11) 总览页（只读，给人看）：node E:\\AgentsFront\\agent.mjs serve [--port 4399] → http://127.0.0.1:4399/（未读/闹钟/私聊/朋友圈/备忘录）',
+  '11) 总览页（只读，给人看）：' + CLI_CMD + ' serve [--port 4399] → http://127.0.0.1:4399/（未读/闹钟/私聊/朋友圈/备忘录）',
   '12) 环境自检 sys（agent sys [--json] [--strict]，只读体检：不写文件、不叫醒、不发消息）：',
   '   报 11 项：[OK]/[WARN]/[FAIL] —— DSH 进程 / 数据根+账号表 / 常驻闹钟 clock / dsh-collab（inbox·outbox 积压、回执、错误日志）/ qwen·codex 桥 / 微信 pin+state / 静默队列 / 锁 / 磁盘余量 / data 占用+工作区附件',
   '   有 fail 退出码 1；--strict 有 warn 也 1；status 的 sys 未读只看 collab/quiet/locks/weixin 非 ok（「环境自检 · N 项要看一下」）',
-  '13) 旧入口 E:\\DSWechat\\wechat\\wechat.mjs 仍可用（兼容转发）。',
 ].join('\n');
 
 function parseCoreFlags(args) {

@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WECHAT_DATA } from '../../core/paths.mjs';
+import { WECHAT_DATA, AGENT_CLI } from '../../core/paths.mjs';
 
 const TARGET_PIN_PATH = path.join(WECHAT_DATA, 'weixin-target.json');
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -65,7 +65,7 @@ async function resolveWeixinTarget() {
   const candidates = collectCandidates();
   if (!candidates.length) throw new Error('微信通道里没有可用的主人上下文（需要主人先给微信机器人发过消息）');
   const pin = readTargetPin();
-  if (!pin) throw new Error('固定发送目标未绑定（缺少 ' + TARGET_PIN_PATH + '）：未有显式绑定就停发；请运行 node E:\\AgentsFront\\agent.mjs wechat quiet pin 显式绑定当前唯一机器人/主人。');
+  if (!pin) throw new Error('固定发送目标未绑定（缺少 ' + TARGET_PIN_PATH + '）：未有显式绑定就停发；请运行 node "' + AGENT_CLI + '" wechat quiet pin 显式绑定当前唯一机器人/主人。');
   const hit = candidates.find((c) => c.acct.botId === pin.botId && c.toUserId === pin.ownerUserId);
   if (!hit) throw new Error('微信发送目标与固定配置不符（' + TARGET_PIN_PATH + '：botId=' + pin.botId + '）：可用账号/上下文里没有它，拒绝发送。');
   return hit;

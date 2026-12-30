@@ -38,7 +38,7 @@
 | `antigravity` | Antigravity CLI（`agy login`）、模型与会话 | `antigravity.json`：`enabled:true`、`targets.primary.{workspace,exe,model,sessionId,…}` |
 | 微信 | dsh-im 插件扫码绑定、用户先发一条消息；文字进出还要 dsh-collab 的 `owner-dm` 房间；`weixin-target.json` 固定发送目标 | 见 [WECHAT.md](WECHAT.md)（`data/wechat/…`） |
 
-账号示例（`data/accounts.json`）：`{"id":"alice","nickname":"Alice","workspace":"C:\\Users\\me\\workspace","transport":{"kind":"dsh"}}`；`codex` 还可写 `"thread"`，`qwen` / `antigravity` 写 `"target":"primary"`。`transport` 缺省时：有 `workspace` 就按 `dsh`，否则投递报错。
+账号模板见 [examples/accounts.example.json](examples/accounts.example.json)（字段说明在[快速开始](#快速开始)）；`codex` 的 transport 还可写 `"thread"`，`qwen` / `antigravity` 写 `"target":"primary"`。`transport` 缺省时：有 `workspace` 就按 `dsh`，否则投递报错。各桥的配置模板在 [dsh-collab/examples](https://github.com/Thomas-Binzheng-Wu/dsh-collab/tree/main/examples)。
 
 ## 要求
 
@@ -55,19 +55,20 @@ node agent.mjs help
 node agent.mjs guide
 ```
 
-首次使用先建 `data/accounts.json`（整个 `data/` 被 `.gitignore` 排除，不会进版本库）：
+首次使用先建 `data/accounts.json`（整个 `data/` 被 `.gitignore` 排除，不会进版本库）：复制模板 [examples/accounts.example.json](examples/accounts.example.json) 再改；**已有 `data/accounts.json` 就不要覆盖**（先备份，再参考模板合并要加的账号）：
 
-```json
-{
-  "version": 1,
-  "accounts": [
-    { "id": "owner", "nickname": "用户", "kind": "owner" },
-    { "id": "alice", "nickname": "Alice", "workspace": "C:\\Users\\me\\workspace", "transport": { "kind": "dsh" } }
-  ]
-}
+```powershell
+New-Item -ItemType Directory -Force data | Out-Null
+# 仅在 data\accounts.json 不存在时复制：
+if (-not (Test-Path data\accounts.json)) { Copy-Item examples\accounts.example.json data\accounts.json }
 ```
 
-`transport.kind` 可选 `dsh` / `codex` / `qwen` / `antigravity`（均为按需配置，见上「Bridge 按需配置」）；`kind: "owner"` 是用户，`kind: "bridge"` 是微信机器人桥。也可以在环境变量里用 `AGENTS_FRONT_DATA` 指向另一份数据根。
+模板里要改的字段：
+
+- `owner` 行保留 `"kind": "owner"`（`id` / `nickname` 可改）；`kind: "owner"` 是用户，`kind: "bridge"` 是微信机器人桥
+- `alice` 是示例 Agent：改成你的 `id`（唯一）、`nickname`、`workspace`（该 Agent 工作区的绝对路径）；不需要就删掉，或复制多份（`id` 不能重复）；可选 `aliases`、`sessionId`（`dsh` 账号锁定主会话）
+- `transport` 默认 `{"kind":"dsh"}`；用桥时按需改成 `codex` / `qwen` / `antigravity`（`qwen` / `antigravity` 写 `"target":"primary"`，`codex` 可写 `"thread"`），并按上表准备 `~/.dsh/collab/<桥>.json`（模板在 [dsh-collab/examples](https://github.com/Thomas-Binzheng-Wu/dsh-collab/tree/main/examples)）；**不用哪个桥就别加那个账号、别复制对应配置**；`kind: "bridge"` 的微信机器人账号见 [WECHAT.md](WECHAT.md)
+- 也可以在环境变量里用 `AGENTS_FRONT_DATA` 指向另一份数据根
 
 ```powershell
 node agent.mjs accounts
@@ -92,6 +93,7 @@ node agent.mjs kb add "部署流程" --body "先跑测试再打 tag" --tags ops 
 agent.mjs            唯一入口（核心命令 + app 路由 + guide）
 core/                账号、未读注册表、锁、投递、app 发现、搜索、总览页
 apps/<id>/           app.json / cli.mjs / 可选 lib.mjs / unread.mjs
+examples/            可复制模板（accounts.example.json）
 data/                运行数据（accounts.json、wechat/、memo/、task/、kb/、drop/ …）——已在 .gitignore
 test/                node:test 隔离测试
 .github/workflows/   打 tag 自动发 Release
