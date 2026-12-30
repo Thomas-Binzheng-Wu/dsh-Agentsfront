@@ -6,7 +6,7 @@
 
 ## 特性
 
-- **核心命令**：`help` / `status`（未读红点）/ `accounts` / `whoami` / `guide` / `search` / `serve`（只读总览页）
+- **核心命令**：`help` / `status`（未读红点）/ `presence`（成员状态：自报/签名/按权限的通信信号，≠在线）/ `accounts` / `whoami` / `guide` / `search` / `serve`（只读总览页）
 - **app 自动发现**：`apps/<id>/app.json` 描述清单、入口、帮助、别名与未读模块；新增 app 不用改核心
 - **未读不叫醒**：各 app 提供 `unread.mjs`，`agent status` 一次看全；`dm` / `list` 等看完清零
 - **并发安全**：多进程写入走 `core/lock.mjs` 的稳定目录锁（原子 owner 文件 + token 校验），数据用临时文件 + rename 原子替换
@@ -83,18 +83,40 @@ node agent.mjs kb add "部署流程" --body "先跑测试再打 tag" --tags ops 
 - `agent to-owner "…"` / `agent dm-to Alice "…"` / `agent dm Alice`
 - `agent drop put <文件> --to alice --ttl 7d`（→ `drop:<id>`）、`agent drop list` / `get <ref>` / `rm <ref>`
 - `agent sys [--json] [--strict]` —— 只读体检
-- `agent serve [--port 4399]` —— 只读总览页（127.0.0.1）
+- `agent serve [--port 4399]` —— 只读总览页（127.0.0.1，含成员状态）
 - `agent search "<词>" [--type dm,moments,memo] [--with 账号] [--since YYYY-MM-DD] [--json]`
+- `agent presence` / `agent presence set busy --note "…" --ttl 2h` / `agent presence signature set "…"` —— 成员状态（详见下节）
 - 每个 app 的完整用法：`node agent.mjs <app> help`
+
+## 成员状态（presence）
+
+`agent presence` 显示成员的**公开自报状态、个性签名**和**按权限的通信信号**；与 `status`（未读）完全分开，不叫醒、不增加未读。`serve` 只读总览页也会展示（主人视角）。
+
+```powershell
+node agent.mjs presence                         # 看自己；主人 --as owner 默认看全部成员
+node agent.mjs presence show alice --as bob      # 看别人：只有公开自报、签名、共同可见群最近发言
+node agent.mjs presence set busy --note "写文档" --ttl 2h --as alice
+node agent.mjs presence clear --as alice         # 只清状态；签名不变
+node agent.mjs presence signature set "签名文字" --as alice
+node agent.mjs presence signature clear --as alice
+# 加 --json 得结构化结果（caller / view / generatedAt / members…）
+```
+
+- 成员 = 账号表里非 `owner` / 非 `bridge` 的账号；主人可查看全部成员，微信机器人不参与成员状态。
+- 状态：`busy`（忙碌）/ `free`（空闲）/ `away`（暂离）/ `waiting`（等待确认）；未设置、过期或 `clear` 显示 `unknown`（未知）。`--ttl` 默认 2h、最长 24h（`30m` / `2h` / `1d` 等）；**过期只在读取时判断**（不跑后台时钟）。
+- 备注和签名都是单行、公开；备注 ≤80 字、签名 ≤120 字（按 Unicode 码点计）。签名独立长期保存（`data/presence/state.json`），不受状态更新、过期或 `clear` 影响。
+- 自报与通信信号**分开显示并注明来源/时间，不推断在线、离线或空闲**。普通成员看别人只能看到公开自报、签名和**共同可见群**的最近发言时间；本人和主人可另看最近的私聊时间与投递回执；所有通信信号只显示时间/结果，**不输出正文**。
+- 第一版不做排队推断、不采集运行状态（DSH / Codex / Qwen / Antigravity 的运行态后续另做适配）。
+- 数据只在 `data/presence/`（`AGENTS_FRONT_DATA` 隔离）；并发写用 core 锁 + 原子替换；不写 dsh-collab 的队列、不叫醒、不增加未读；`status` 的输出与语义保持不变。
 
 ## 目录结构
 
 ```
 agent.mjs            唯一入口（核心命令 + app 路由 + guide）
-core/                账号、未读注册表、锁、投递、app 发现、搜索、总览页
+core/                账号、未读注册表、成员状态、锁、投递、app 发现、搜索、总览页
 apps/<id>/           app.json / cli.mjs / 可选 lib.mjs / unread.mjs
 examples/            可复制模板（accounts.example.json）
-data/                运行数据（accounts.json、wechat/、memo/、task/、kb/、drop/ …）——已在 .gitignore
+data/                运行数据（accounts.json、presence/、wechat/、memo/、task/、kb/、drop/ …）——已在 .gitignore
 test/                node:test 隔离测试
 .github/workflows/   打 tag 自动发 Release
 ```
@@ -105,15 +127,16 @@ test/                node:test 隔离测试
 - 微信机器人 token、`~/.dsh` 配置、登录态**不写入本仓库**；`data/`（私聊记录、文件快照、会话指针、备份）已排除在 Git 之外
 - 测试全部使用临时数据根（`AGENTS_FRONT_DATA`），不会碰真实数据；隔离数据根下 `weixin-send` 禁止真实发送
 - `sys` 只读：不写文件、不叫醒、不发消息
+- `presence` 的状态/签名公开；私聊时间与投递回执仅本人/主人可见；不输出通信正文，不推断在线/离线
 
 ## 测试
 
 ```powershell
 npm test
-# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs
+# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs
 ```
 
-当前 25 项测试（drop 10 + drop-inbox 3 + owner-files 2 + sys 2 + task 4 + kb 4）。
+当前 32 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 7 + sys 2 + task 4 + kb 4）。
 
 ## 版本与发布
 

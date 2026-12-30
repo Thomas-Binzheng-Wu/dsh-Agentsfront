@@ -1,0 +1,421 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawnSync, spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+// 2026-12-30：成员状态 presence —— 自报/签名/按权限的通信信号（AGENTS_FRONT_DATA 隔离，不碰真实数据）
+const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent.mjs')
+const T = (s) => '2026-12-30T' + s + 'Z'
+const SECRETS = ['SECRET_MSG_ALICE', 'SECRET_MSG_BOB', 'SECRET_MSG_CAROL', 'SECRET_MSG_DAVE', 'SECRET_SYS_ALICE', 'SECRET_PRIV_ALICE', 'SECRET_DM_OWNER_ALICE', 'SECRET_DM_OWNER_BOB', 'SECRET_PAIR_AB']
+
+function makeEnv() {
+  let tmpBase = os.tmpdir()
+  if (!path.isAbsolute(tmpBase) || !fs.existsSync(tmpBase)) tmpBase = path.resolve(path.dirname(AGENT), 'test', '.tmp')
+  fs.mkdirSync(tmpBase, { recursive: true })
+  const root = fs.mkdtempSync(path.join(tmpBase, 'agentsfront-presence-'))
+  const data = path.join(root, 'data')
+  const ws = { alice: path.join(root, 'ws-alice'), bob: path.join(root, 'ws-bob'), carol: path.join(root, 'ws-carol'), dave: path.join(root, 'ws-dave'), wechat: path.join(root, 'ws-wechat') }
+  for (const p of [data, ...Object.values(ws)]) fs.mkdirSync(p, { recursive: true })
+  fs.writeFileSync(path.join(data, 'accounts.json'), JSON.stringify({ version: 1, accounts: [
+    { id: 'owner', nickname: '主人', kind: 'owner' },
+    { id: 'alice', nickname: 'Alice', workspace: ws.alice, transport: { kind: 'dsh' }, sessionId: 's-alice' },
+    { id: 'bob', nickname: 'Bob', workspace: ws.bob, transport: { kind: 'codex', target: 'primary' } },
+    { id: 'carol', nickname: 'Carol', workspace: ws.carol, transport: { kind: 'qwen', target: 'primary' } },
+    { id: 'dave', nickname: 'Dave', workspace: ws.dave, transport: { kind: 'dsh' }, sessionId: 's-dave' },
+    { id: 'wechat', nickname: '微信机器人', kind: 'bridge', workspace: ws.wechat },
+  ] }, null, 2))
+  const collab = path.join(data, 'collab')
+  const dm = path.join(data, 'wechat', 'dm')
+  const pairs = path.join(dm, 'pairs')
+  for (const p of [collab, dm, pairs]) fs.mkdirSync(p, { recursive: true })
+  fs.writeFileSync(path.join(collab, 'rooms.json'), JSON.stringify({ rooms: [
+    { id: 'default', name: '群聊', members: [
+      { kind: 'session', sessionId: 's-alice', label: 'Alice', alias: 'Alice', cwd: ws.alice },
+      { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+      { kind: 'qwen', alias: 'Carol', label: 'Carol', target: 'primary' },
+    ] },
+    { id: 'side', name: '侧群', members: [
+      { kind: 'codex', alias: 'Bob', label: 'Bob', target: 'primary' },
+      { kind: 'session', sessionId: 's-dave', label: 'Dave', alias: 'Dave', cwd: ws.dave },
+    ] },
+    { id: 'owner-to-alice', name: '私聊', members: [
+      { kind: 'session', sessionId: 's-alice', label: 'Alice', alias: 'Alice', cwd: ws.alice },
+    ] },
+  ] }))
+  const msgs = [
+    { seq: 1, room: 'default', from: 'Alice', kind: 'agent', text: 'SECRET_MSG_ALICE', at: T('10:00:00.000') },
+    { seq: 2, room: 'default', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('10:05:00.000') },
+    { seq: 3, room: 'default', from: 'Carol', kind: 'agent', text: 'SECRET_MSG_CAROL', at: T('10:06:00.000') },
+    { seq: 4, room: 'default', from: '主人', kind: 'human', text: 'hello', at: T('10:07:00.000') },
+    { seq: 5, room: 'side', from: 'Bob', kind: 'agent', text: 'SECRET_MSG_BOB', at: T('10:30:00.000') },
+    { seq: 6, room: 'side', from: 'Dave', kind: 'agent', text: 'SECRET_MSG_DAVE', at: T('10:40:00.000') },
+    { seq: 7, room: 'default', from: 'Alice', kind: 'system', text: 'SECRET_SYS_ALICE', at: T('11:00:00.000') },
+    { seq: 8, room: 'owner-to-alice', from: 'Alice', kind: 'agent', text: 'SECRET_PRIV_ALICE', at: T('11:30:00.000') },
+  ]
+  fs.writeFileSync(path.join(collab, 'messages.jsonl'), msgs.map((m) => JSON.stringify(m)).join('\n') + '\n')
+  const receipts = [
+    { id: 'r1', at: T('09:50:00.000'), room: 'owner-to-alice', ok: true, recipients: 1, detail: ['Alice'] },
+    { id: 'r2', at: T('10:15:00.000'), room: 'owner-to-alice', ok: false, recipients: 0, error: '限流：刚叫过 Alice，40 秒后再试' },
+    { id: 'r3', at: T('10:20:00.000'), room: 'owner-to-bob', ok: true, recipients: 1, detail: ['Bob'] },
+    { id: 'r4', at: T('10:25:00.000'), room: 'owner-to-carol', ok: false, reason: 'dispatch-failed', error: 'Carol：[未投递] 超时' },
+    { id: 'r5', at: T('10:26:00.000'), room: 'owner-dm', ok: true, recipients: 1 },
+  ]
+  fs.writeFileSync(path.join(collab, 'inbox-receipts.jsonl'), receipts.map((r) => JSON.stringify(r)).join('\n') + '\n')
+  fs.writeFileSync(path.join(dm, 'alice.jsonl'), JSON.stringify({ seq: 1, from: 'alice', to: 'owner', text: 'SECRET_DM_OWNER_ALICE', at: T('09:00:00.000') }) + '\n')
+  fs.writeFileSync(path.join(dm, 'bob.jsonl'), JSON.stringify({ seq: 1, from: 'bob', to: 'owner', text: 'SECRET_DM_OWNER_BOB', at: T('09:10:00.000') }) + '\n')
+  fs.writeFileSync(path.join(pairs, 'alice--bob.jsonl'), JSON.stringify({ seq: 1, from: 'alice', to: 'bob', text: 'SECRET_PAIR_AB', at: T('09:30:00.000') }) + '\n')
+  const dshHome = path.join(root, 'dsh-home')
+  fs.mkdirSync(dshHome, { recursive: true })
+  const env = { ...process.env, AGENTS_FRONT_DATA: data, AGENTS_FRONT_DSH_HOME: dshHome, NO_COLOR: '1' }
+  delete env.AGENTS_FRONT_COLLAB_DIR
+  const run = (args, opts = {}) => spawnSync(process.execPath, [AGENT, ...args], { cwd: opts.cwd || ws.alice, env, encoding: 'utf8', timeout: 60000 })
+  const pr = (args, opts = {}) => {
+    const r = run(['presence', ...args], opts)
+    return { code: r.status, out: ((r.stdout || '') + (r.stderr || '')).trim(), stdout: r.stdout || '', stderr: r.stderr || '' }
+  }
+  const prj = (args, opts = {}) => {
+    const r = pr([...args, '--json'], opts)
+    let json = null
+    try { json = JSON.parse(r.stdout) } catch { }
+    return { ...r, json }
+  }
+  return { root, data, ws, env, run, pr, prj, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
+}
+const memberOf = (json, id) => (json && json.members ? json.members.find((m) => m.id === id) : null)
+
+test('presence set/show/clear：自报状态、默认 TTL 2h、JSON 字段、非法参数', () => {
+  const env = makeEnv()
+  try {
+    let r = env.prj(['set', 'busy', '--note', '写文档', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.ok, true)
+    let m = r.json.member
+    assert.equal(m.status.state, 'busy')
+    assert.equal(m.status.note, '写文档')
+    assert.equal(m.status.source, 'self')
+    assert.equal(m.status.expired, false)
+    assert.equal(Date.parse(m.status.expiresAt) - Date.parse(m.status.updatedAt), 2 * 60 * 60 * 1000)
+    r = env.prj(['show', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    m = memberOf(r.json, 'alice')
+    assert.equal(r.json.caller, 'alice')
+    assert.equal(m.visibility, 'self')
+    assert.equal(m.status.state, 'busy')
+    assert.equal(m.status.note, '写文档')
+    r = env.prj(['set', 'away', '--ttl', '24h', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(Date.parse(r.json.member.status.expiresAt) - Date.parse(r.json.member.status.updatedAt), 24 * 60 * 60 * 1000)
+    for (const args of [
+      ['set', 'online', '--as', 'alice'],
+      ['set', 'busy', '--ttl', '25h', '--as', 'alice'],
+      ['set', 'busy', '--ttl', '0s', '--as', 'alice'],
+      ['set', 'busy', '--ttl', 'forever', '--as', 'alice'],
+      ['set', 'busy', '--as', 'alice', '--bogus'],
+    ]) {
+      const x = env.pr(args)
+      assert.equal(x.code, 1, 'should reject: ' + args.join(' ') + ' | ' + x.out)
+    }
+    r = env.prj(['clear', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.status.state, 'unknown')
+    assert.equal(r.json.member.status.note, null)
+    assert.equal(r.json.member.status.source, null)
+    r = env.prj(['show', '--as', 'alice'])
+    assert.equal(memberOf(r.json, 'alice').status.state, 'unknown')
+    for (const st of ['free', 'away', 'waiting']) {
+      const x = env.prj(['set', st, '--as', 'alice'])
+      assert.equal(x.code, 0, x.out)
+      assert.equal(x.json.member.status.state, st)
+    }
+    // 主人默认 show 全部成员
+    const ownerShow = env.prj(['--as', 'owner'])
+    assert.equal(ownerShow.code, 0, ownerShow.out)
+    assert.deepEqual(ownerShow.json.members.map((x) => x.id), ['alice', 'bob', 'carol', 'dave'])
+    assert.equal(ownerShow.json.view, 'owner')
+  } finally { env.cleanup() }
+})
+
+test('状态过期（读取时）→ unknown 且不显示旧备注；签名独立持久化，不受状态更新/过期/clear 影响', async () => {
+  const env = makeEnv()
+  try {
+    let r = env.prj(['signature', 'set', '第一版签名', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    const sig1 = r.json.member.signature
+    assert.equal(sig1.text, '第一版签名')
+    assert.ok(sig1.updatedAt)
+    r = env.prj(['set', 'free', '--note', '短暂离开', '--ttl', '1s', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.status.state, 'free')
+    await new Promise((res) => setTimeout(res, 1250))
+    r = env.prj(['show', '--as', 'alice'])
+    let m = memberOf(r.json, 'alice')
+    assert.equal(m.status.state, 'unknown')
+    assert.equal(m.status.note, null)
+    assert.equal(m.status.expired, true)
+    assert.equal(m.signature.text, '第一版签名')
+    assert.equal(m.signature.updatedAt, sig1.updatedAt)
+    // 过期是读取时判断：文件里的 status 还在（没有后台时钟去改它）
+    const raw = JSON.parse(fs.readFileSync(path.join(env.data, 'presence', 'state.json'), 'utf8'))
+    assert.equal(raw.members.alice.status.state, 'free')
+    // 状态更新不影响签名
+    r = env.prj(['set', 'busy', '--note', '忙', '--ttl', '2h', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.signature.text, '第一版签名')
+    assert.equal(r.json.member.signature.updatedAt, sig1.updatedAt)
+    // 改签名不影响状态
+    r = env.prj(['signature', 'set', '第二版签名', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.status.state, 'busy')
+    assert.equal(r.json.member.signature.text, '第二版签名')
+    assert.notEqual(r.json.member.signature.updatedAt, sig1.updatedAt)
+    // clear 状态保留签名
+    r = env.prj(['clear', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.status.state, 'unknown')
+    assert.equal(r.json.member.signature.text, '第二版签名')
+    // clear 签名保留状态
+    r = env.prj(['set', 'waiting', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    r = env.prj(['signature', 'clear', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.signature.text, null)
+    assert.equal(r.json.member.status.state, 'waiting')
+  } finally { env.cleanup() }
+})
+
+test('签名单行/限长（按码点计长，emoji 不切坏）；空签名/换行拒绝；备注限长', () => {
+  const env = makeEnv()
+  try {
+    let r = env.prj(['signature', 'set', 'a'.repeat(120), '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.signature.text.length, 120)
+    r = env.pr(['signature', 'set', 'a'.repeat(121), '--as', 'alice'])
+    assert.equal(r.code, 1)
+    assert.match(r.out, /太长/)
+    r = env.prj(['signature', 'set', '😀'.repeat(120), '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(Array.from(r.json.member.signature.text).length, 120)
+    assert.equal(r.json.member.signature.text, '😀'.repeat(120))
+    r = env.pr(['signature', 'set', '😀'.repeat(121), '--as', 'alice'])
+    assert.equal(r.code, 1)
+    assert.match(r.out, /太长/)
+    r = env.prj(['show', '--as', 'alice'])
+    assert.equal(memberOf(r.json, 'alice').signature.text, '😀'.repeat(120))
+    r = env.pr(['signature', 'set', 'line1\nline2', '--as', 'alice'])
+    assert.equal(r.code, 1)
+    assert.match(r.out, /单行|换行/)
+    r = env.pr(['set', 'busy', '--note', 'line1\r\nline2', '--as', 'alice'])
+    assert.equal(r.code, 1)
+    assert.match(r.out, /单行|换行/)
+    r = env.pr(['signature', 'set', '   ', '--as', 'alice'])
+    assert.equal(r.code, 1)
+    r = env.prj(['set', 'busy', '--note', '😀'.repeat(80), '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.status.note, '😀'.repeat(80))
+    r = env.pr(['set', 'busy', '--note', '😀'.repeat(81), '--as', 'alice'])
+    assert.equal(r.code, 1)
+    assert.match(r.out, /太长/)
+    r = env.prj(['set', 'busy', '--note', '', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.member.status.note, null)
+  } finally { env.cleanup() }
+})
+
+test('通信信号与权限：普通成员只看公开自报/签名/共同可见群；本人/主人按权限看私聊时间与投递；从不输出正文', () => {
+  const env = makeEnv()
+  try {
+    assert.equal(env.prj(['signature', 'set', 'Alice 的签名', '--as', 'alice']).code, 0)
+    assert.equal(env.prj(['set', 'busy', '--note', '公开备注', '--as', 'alice']).code, 0)
+    // Bob 看 Alice：公开自报+签名+共同群（默认群）最近发言
+    let r = env.prj(['show', 'alice', '--as', 'bob'])
+    assert.equal(r.code, 0, r.out)
+    let m = memberOf(r.json, 'alice')
+    assert.equal(m.visibility, 'public')
+    assert.equal(m.status.state, 'busy')
+    assert.equal(m.status.note, '公开备注')
+    assert.equal(m.status.source, 'self')
+    assert.ok(m.status.updatedAt)
+    assert.equal(m.signature.text, 'Alice 的签名')
+    assert.equal(m.communication.groupLastSpoke.at, T('10:00:00.000'))
+    assert.equal('privateLastMessage' in m.communication, false)
+    assert.equal('lastDelivery' in m.communication, false)
+    for (const s of SECRETS) assert.ok(!r.out.includes(s), 'leaked ' + s)
+    assert.doesNotMatch(r.out, /私聊最近消息|最近投递/)
+    // Alice 看 Bob：共同群只有 default（10:05），不能看到 Bob 在 side 的 10:30
+    r = env.prj(['show', 'bob', '--as', 'alice'])
+    m = memberOf(r.json, 'bob')
+    assert.equal(m.visibility, 'public')
+    assert.equal(m.communication.groupLastSpoke.at, T('10:05:00.000'))
+    assert.equal('privateLastMessage' in m.communication, false)
+    // Alice 看 Dave：没有共同可见群 → null，不泄露 side 的发言
+    r = env.prj(['show', 'dave', '--as', 'alice'])
+    m = memberOf(r.json, 'dave')
+    assert.equal(m.communication.groupLastSpoke, null)
+    assert.equal('privateLastMessage' in m.communication, false)
+    for (const s of SECRETS) assert.ok(!r.out.includes(s), 'leaked ' + s)
+    // Alice 看自己：通信含私聊时间/投递；共同群排除私聊房间与系统消息
+    r = env.prj(['show', '--as', 'alice'])
+    m = memberOf(r.json, 'alice')
+    assert.equal(m.visibility, 'self')
+    assert.equal(m.communication.groupLastSpoke.at, T('10:00:00.000'))
+    assert.equal(m.communication.privateLastMessage.at, T('09:30:00.000'))
+    assert.equal(m.communication.lastDelivery.at, T('10:15:00.000'))
+    assert.equal(m.communication.lastDelivery.ok, false)
+    assert.match(m.communication.lastDelivery.error, /限流/)
+    for (const s of SECRETS) assert.ok(!r.out.includes(s), 'leaked ' + s)
+    // 主人看 Bob：可见 side 群（10:30）、私聊最近（09:30）、最近投递（10:20 ok）
+    r = env.prj(['show', 'bob', '--as', 'owner'])
+    m = memberOf(r.json, 'bob')
+    assert.equal(m.visibility, 'owner')
+    assert.equal(m.communication.groupLastSpoke.at, T('10:30:00.000'))
+    assert.equal(m.communication.privateLastMessage.at, T('09:30:00.000'))
+    assert.equal(m.communication.lastDelivery.ok, true)
+    assert.equal(m.communication.lastDelivery.at, T('10:20:00.000'))
+    for (const s of SECRETS) assert.ok(!r.out.includes(s), 'leaked ' + s)
+    // --all：成员视角（自己 full，别人 public）与主人视角（全部 owner）
+    r = env.prj(['show', '--all', '--as', 'alice'])
+    assert.equal(r.code, 0, r.out)
+    assert.deepEqual(r.json.members.map((x) => x.id), ['alice', 'bob', 'carol', 'dave'])
+    assert.equal(memberOf(r.json, 'alice').visibility, 'self')
+    assert.equal(memberOf(r.json, 'bob').visibility, 'public')
+    assert.equal('lastDelivery' in memberOf(r.json, 'bob').communication, false)
+    r = env.prj(['show', '--all', '--as', 'owner'])
+    assert.equal(r.json.view, 'owner')
+    assert.ok(r.json.members.every((x) => x.visibility === 'owner'))
+    assert.ok('lastDelivery' in memberOf(r.json, 'carol').communication)
+    // 非成员（owner / bridge）不能自报，也不能当 show 的目标
+    assert.equal(env.pr(['set', 'busy', '--as', 'wechat']).code, 1)
+    assert.equal(env.pr(['set', 'busy', '--as', 'owner']).code, 1)
+    assert.equal(env.pr(['signature', 'set', 'x', '--as', 'wechat']).code, 1)
+    assert.equal(env.pr(['show', 'owner', '--as', 'alice']).code, 1)
+    assert.equal(env.pr(['show', '--all', '--as', 'wechat']).code, 1)
+    assert.equal(env.pr(['show', 'nobody', '--as', 'alice']).code, 1)
+    // 文本输出的公开视角只有共同群那一条
+    r = env.pr(['show', 'bob', '--as', 'alice'])
+    assert.doesNotMatch(r.out, /私聊最近消息|最近投递|SECRET_/)
+    r = env.pr(['show', '--as', 'alice'])
+    assert.match(r.out, /私聊最近消息/)
+  } finally { env.cleanup() }
+})
+
+test('原 status 未读行为不变；presence 不增未读、不写 inbox；help/guide 列出 presence', () => {
+  const env = makeEnv()
+  try {
+    const before = env.run(['status', '--json', '--as', 'alice'])
+    assert.equal(before.status, 0, before.stderr)
+    const bj = JSON.parse(before.stdout)
+    const inbox = path.join(env.data, 'collab', 'inbox.jsonl')
+    assert.equal(fs.existsSync(inbox), false)
+    assert.equal(env.prj(['set', 'busy', '--note', 'x', '--as', 'alice']).code, 0)
+    assert.equal(env.prj(['signature', 'set', 'sig', '--as', 'alice']).code, 0)
+    assert.equal(env.prj(['clear', '--as', 'alice']).code, 0)
+    const after = env.run(['status', '--json', '--as', 'alice'])
+    assert.equal(after.status, 0, after.stderr)
+    const aj = JSON.parse(after.stdout)
+    assert.deepEqual(aj.apps, bj.apps)
+    assert.equal(aj.total, bj.total)
+    assert.ok(!(aj.apps || []).some((a) => a.app === 'presence'))
+    assert.equal(fs.existsSync(inbox), false, 'presence 不应写 inbox')
+    const help = env.run(['help'])
+    assert.equal(help.status, 0)
+    assert.match(help.stdout, /presence/)
+    assert.match(help.stdout, /成员状态/)
+    assert.match(help.stdout, /status .*看未读/)
+    const guide = env.run(['guide'])
+    assert.equal(guide.status, 0)
+    assert.match(guide.stdout, /成员状态 presence/)
+    assert.match(guide.stdout, /13\) 成员状态/)
+    const ph = env.pr(['--help'])
+    assert.equal(ph.code, 0)
+    assert.match(ph.out, /presence set <busy\|free\|away\|waiting>/)
+    // 签名文本恰好是 help 时不能被当成帮助
+    const h = env.prj(['signature', 'set', 'help', '--as', 'alice'])
+    assert.equal(h.code, 0, h.out)
+    assert.equal(h.json.member.signature.text, 'help')
+  } finally { env.cleanup() }
+})
+
+test('并发设置状态与签名不会互相覆盖（core/lock 原子写）', async () => {
+  const env = makeEnv()
+  try {
+    const runAsync = (args) => new Promise((resolve) => {
+      const c = spawn(process.execPath, [AGENT, 'presence', ...args], { cwd: env.ws.alice, env: env.env, stdio: ['ignore', 'pipe', 'pipe'] })
+      let out = ''
+      c.stdout.on('data', (d) => { out += String(d) })
+      c.stderr.on('data', (d) => { out += String(d) })
+      c.on('close', (code) => resolve({ code, out }))
+    })
+    const [a, b] = await Promise.all([
+      runAsync(['set', 'busy', '--note', '并发状态', '--as', 'alice']),
+      runAsync(['signature', 'set', '并发签名', '--as', 'alice']),
+    ])
+    assert.equal(a.code, 0, a.out)
+    assert.equal(b.code, 0, b.out)
+    const r = env.prj(['show', '--as', 'alice'])
+    const m = memberOf(r.json, 'alice')
+    assert.equal(m.status.state, 'busy')
+    assert.equal(m.status.note, '并发状态')
+    assert.equal(m.signature.text, '并发签名')
+  } finally { env.cleanup() }
+})
+
+function startServe(env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [AGENT, 'serve', '--port', '0'], { cwd: env.ws.alice, env: env.env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''
+    const timer = setTimeout(() => { try { child.kill() } catch { } reject(new Error('serve start timeout: ' + out.slice(0, 300))) }, 15000)
+    child.stdout.on('data', (d) => {
+      out += String(d)
+      const m = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(out)
+      if (m) { clearTimeout(timer); resolve({ child, port: Number(m[1]) }) }
+    })
+    child.stderr.on('data', (d) => { out += String(d) })
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error('serve exited ' + code + ': ' + out.slice(0, 300))) })
+  })
+}
+
+test('网页总览：显示成员状态且备注/签名做 HTML 转义；API presence 不含通信正文', async () => {
+  const env = makeEnv()
+  let child = null
+  try {
+    const note = '<img src=x onerror=alert(1)>'
+    const sig = '<script>alert("x")</script>'
+    assert.equal(env.prj(['set', 'busy', '--note', note, '--as', 'alice']).code, 0)
+    assert.equal(env.prj(['signature', 'set', sig, '--as', 'alice']).code, 0)
+    const srv = await startServe(env)
+    child = srv.child
+    const html = await (await fetch('http://127.0.0.1:' + srv.port + '/')).text()
+    const api = await (await fetch('http://127.0.0.1:' + srv.port + '/api.json')).json()
+    assert.ok(Array.isArray(api.presence))
+    assert.equal(api.presence.length, 4)
+    const am = api.presence.find((x) => x.id === 'alice')
+    assert.equal(am.status.state, 'busy')
+    assert.equal(am.status.note, note)
+    assert.equal(am.signature.text, sig)
+    assert.ok('privateLastMessage' in am.communication)
+    assert.ok('lastDelivery' in am.communication)
+    const apiPres = JSON.stringify(api.presence)
+    for (const s of SECRETS) assert.ok(!apiPres.includes(s), 'api presence leaked ' + s)
+    const start = html.indexOf('<section><h2>成员状态')
+    assert.ok(start >= 0, 'missing presence section')
+    const end = html.indexOf('</section>', start)
+    const section = html.slice(start, end + 10)
+    assert.ok(section.includes('&lt;img src=x onerror=alert(1)&gt;'), 'note not escaped')
+    assert.ok(section.includes('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;'), 'signature not escaped')
+    assert.ok(!section.includes('<img src=x'), 'raw img tag in presence section')
+    assert.ok(!section.includes('<script>alert'), 'raw script tag in presence section')
+    for (const s of SECRETS) assert.ok(!section.includes(s), 'presence section leaked ' + s)
+    assert.ok(section.includes('Alice'))
+    assert.ok(section.includes('共同群最近发言'))
+    assert.ok(section.includes('私聊最近消息'))
+    assert.ok(section.includes('最近投递'))
+  } finally {
+    if (child) {
+      await new Promise((resolve) => { child.once('exit', resolve); try { child.kill() } catch { resolve() } ; setTimeout(resolve, 2000) })
+    }
+    env.cleanup()
+  }
+})

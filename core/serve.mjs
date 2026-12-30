@@ -6,6 +6,7 @@ import path from 'node:path';
 import { WECHAT_DATA } from './paths.mjs';
 import { collectUnread } from './unread.mjs';
 import { readNotes, clockHealth } from '../apps/memo/lib.mjs';
+import { collectOverviewPresence, STATUS_LABELS, SOURCE_GROUP, SOURCE_DM, SOURCE_RECEIPTS } from './presence.mjs';
 
 const DM_DIR = path.join(WECHAT_DATA, 'dm');
 const PAIRS_DIR = path.join(DM_DIR, 'pairs');
@@ -38,7 +39,7 @@ function clockBrief() {
 }
 
 export async function collectOverview(accounts) {
-  const out = { generatedAt: new Date().toISOString(), unread: [], dmRecent: [], dmTotal: 0, moments: [], notes: [], clock: null, errors: [] };
+  const out = { generatedAt: new Date().toISOString(), unread: [], presence: [], dmRecent: [], dmTotal: 0, moments: [], notes: [], clock: null, errors: [] };
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const nameOf = (id) => { if (id === 'owner') return '主人'; const a = byId.get(id); return a ? (a.nickname || id) : (id || ''); };
   for (const a of accounts) {
@@ -104,6 +105,7 @@ export async function collectOverview(accounts) {
     });
   } catch (e) { out.errors.push('备忘录：' + (e && e.message ? e.message : e)); }
   out.clock = clockBrief();
+  try { out.presence = collectOverviewPresence(accounts); } catch (e) { out.errors.push('成员状态：' + (e && e.message ? e.message : e)); }
   return out;
 }
 
@@ -160,6 +162,46 @@ function renderHtml(d) {
     }
     out.push('</tbody></table>');
   }
+  out.push('</section>');
+  // 成员状态（自报 + 通信；只显示时间/结果，不显示消息正文；所有用户文本都 esc）
+  out.push('<section><h2>成员状态 <span class="small">（公开自报 + 签名 + 通信信号；未知 ≠ 离线；不推断在线/离线）</span></h2>');
+  if (!d.presence || !d.presence.length) out.push('<div class="small">（没有成员账号）</div>');
+  else {
+    out.push('<table><thead><tr><th>成员</th><th>自报</th><th>签名</th><th>通信（来源 + 时间）</th></tr></thead><tbody>');
+    for (const m of d.presence) {
+      const st = m.status || { state: 'unknown' };
+      let stHtml;
+      if (st.state === 'unknown') {
+        stHtml = '<span class="tag gray">未知</span>';
+        if (st.expired) stHtml += '<div class="small">自报已过期（来源：self；上次更新 ' + esc(localTime(st.updatedAt)) + '；到期 ' + esc(localTime(st.expiresAt)) + '）</div>';
+        else stHtml += '<div class="small">未设置 / 已清除</div>';
+      } else {
+        stHtml = '<span class="tag">' + esc(STATUS_LABELS[st.state] || st.state) + '</span>';
+        if (st.note) stHtml += ' <span class="text">' + esc(st.note) + '</span>';
+        stHtml += '<div class="small">来源：' + esc(st.source || 'self') + ' · 更新 ' + esc(localTime(st.updatedAt)) + ' · 到期 ' + esc(localTime(st.expiresAt)) + '</div>';
+      }
+      const sg = m.signature || {};
+      const sigHtml = sg.text
+        ? esc(sg.text) + '<div class="small">来源：' + esc(sg.source || 'self') + (sg.updatedAt ? ' · 更新 ' + esc(localTime(sg.updatedAt)) : '') + '</div>'
+        : '<span class="small">—</span>';
+      const c = m.communication || {};
+      const parts = [];
+      parts.push('<div>共同群最近发言：' + (c.groupLastSpoke ? esc(localTime(c.groupLastSpoke.at)) + '<span class="small">（来源：' + esc(c.groupLastSpoke.source) + '；时间 ' + esc(localTime(c.groupLastSpoke.at)) + '）</span>' : '<span class="small">—（来源：' + esc(SOURCE_GROUP) + '）</span>') + '</div>');
+      if (Object.prototype.hasOwnProperty.call(c, 'privateLastMessage')) {
+        parts.push('<div>私聊最近消息：' + (c.privateLastMessage ? esc(localTime(c.privateLastMessage.at)) + '<span class="small">（来源：' + esc(c.privateLastMessage.source) + '；时间 ' + esc(localTime(c.privateLastMessage.at)) + '）</span>' : '<span class="small">—（来源：' + esc(SOURCE_DM) + '）</span>') + '</div>');
+        const del = c.lastDelivery;
+        if (!del) parts.push('<div>最近投递：<span class="small">—（来源：' + esc(SOURCE_RECEIPTS) + '）</span></div>');
+        else {
+          const outcome = del.ok === true ? '成功' : (del.ok === false ? '失败' : '状态未知');
+          const extra = del.reason ? '（' + del.reason + '）' : (del.error ? '（' + del.error + '）' : '');
+          parts.push('<div>最近投递：' + esc(outcome + extra) + ' · ' + esc(localTime(del.at)) + '<span class="small">（来源：' + esc(del.source) + '；时间 ' + esc(localTime(del.at)) + '）</span></div>');
+        }
+      }
+      out.push('<tr><td><b>' + esc(m.nickname) + '</b> <span class="small">' + esc(m.id) + '</span></td><td>' + stHtml + '</td><td>' + sigHtml + '</td><td>' + parts.join('') + '</td></tr>');
+    }
+    out.push('</tbody></table>');
+  }
+  out.push('<div class="small">通信信号只列时间与投递结果，不展示消息正文；普通成员在 CLI 里只能看到公开自报、签名与共同可见群最近发言（本页是主人视角）。</div>');
   out.push('</section>');
   // 闹钟
   const c = d.clock || {};

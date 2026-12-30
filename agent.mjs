@@ -10,6 +10,7 @@ import { collectUnread } from './core/unread.mjs';
 import { listApps, findApp, defaultApp } from './core/apps.mjs';
 import { searchAll, localTime as searchLocalTime } from './core/search.mjs';
 import { runServe } from './core/serve.mjs';
+import { presenceMembers, isPresenceMember, parseTtlMs, setMemberStatus, clearMemberStatus, setMemberSignature, clearMemberSignature, buildPresenceReport, formatPresenceReport, STATUS_LABELS, NOTE_MAX, SIGNATURE_MAX } from './core/presence.mjs';
 
 function fail(msg) { console.error(String(msg)); process.exit(1); }
 
@@ -25,12 +26,15 @@ function printHelp() {
     '',
     '核心命令：',
     '  help                             这份说明',
-    '  status [--as 账号] [--json]      看未读：各 app 的未读（不叫醒任何人）',
+    '  status [--as 账号] [--json]      看未读：各 app 的未读（不叫醒任何人；仍只管未读）',
+    '  presence [show [账号]|--all] [--json]  成员状态：公开自报/签名/按权限的通信信号（≠在线；不叫醒、不增未读）',
+    '  presence set <busy|free|away|waiting> [--note "…"] [--ttl 2h]  ·  presence clear',
+    '  presence signature set "<签名>" / clear   个性签名（独立长期保存，不受状态过期/clear 影响）',
     '  accounts [--json]                账号表（id / 昵称 / 群备注 / 投递）',
     '  whoami [--as 账号] [--json]      我在当前目录是哪个账号',
     '  search "<关键词>" [选项]         跨私聊/朋友圈/备忘录搜索（只读；按调用者权限过滤）',
     '      --type dm,moments,memo · --with 账号 · --since/--until YYYY-MM-DD · --limit N · --json',
-    '  serve [--port 4399]              只读总览页（127.0.0.1）：未读/闹钟/私聊/朋友圈/备忘录',
+    '  serve [--port 4399]              只读总览页（127.0.0.1）：未读/成员状态/闹钟/私聊/朋友圈/备忘录',
     '  guide                            给别的 Agent 看的速查（AGENTS.md 用）',
     '  <app> <子命令>                   某个 app（第一个 app = wechat；默认 app 可省略名字）',
     '',
@@ -107,10 +111,14 @@ const GUIDE = [
   '   【备忘录提醒 · 来自 <昵称>】⏰ … = 到点的闹钟提醒；办完用 memo done <编号> --as 自己 销掉，要回复用 dm-to',
   '   外层「群聊 · 私聊」和 collab 群聊说明是投递壳，对私聊不适用；不要用 collab.mjs say。',
   '10) 规矩：私聊只有双方能看；朋友圈所有账号+主人可见（先不做屏蔽）；备忘录只有记的人、提醒接收人和主人能看；dm <对象> / moments list 看完未读清零，备忘录 done 才清；drop 只有上传者、收件人、主人能看（list/get 后自己的未读清零，过期自动清理）。',
-  '11) 总览页（只读，给人看）：' + CLI_CMD + ' serve [--port 4399] → http://127.0.0.1:4399/（未读/闹钟/私聊/朋友圈/备忘录）',
+  '11) 总览页（只读，给人看）：' + CLI_CMD + ' serve [--port 4399] → http://127.0.0.1:4399/（未读/成员状态/闹钟/私聊/朋友圈/备忘录）',
   '12) 环境自检 sys（agent sys [--json] [--strict]，只读体检：不写文件、不叫醒、不发消息）：',
   '   报 11 项：[OK]/[WARN]/[FAIL] —— DSH 进程 / 数据根+账号表 / 常驻闹钟 clock / dsh-collab（inbox·outbox 积压、回执、错误日志）/ qwen·codex 桥 / 微信 pin+state / 静默队列 / 锁 / 磁盘余量 / data 占用+工作区附件',
   '   有 fail 退出码 1；--strict 有 warn 也 1；status 的 sys 未读只看 collab/quiet/locks/weixin 非 ok（「环境自检 · N 项要看一下」）',
+  '13) 成员状态 presence（自报与通信分开显示、来源+时间；不推断在线/离线/空闲；不叫醒、不增未读；status 仍只管未读）：',
+  '   ' + CLI_CMD + ' presence [show [账号]|--all] [--json]   看自己（主人默认看全部）；普通成员看别人只显示公开自报、签名、共同可见群最近发言；本人/主人按权限多看通信',
+  '   ' + CLI_CMD + ' presence set <busy|free|away|waiting> [--note "备注"] [--ttl 2h]   自报状态（默认 2h、最长 24h；未设/过期/clear = unknown）',
+  '   ' + CLI_CMD + ' presence clear  ·  ' + CLI_CMD + ' presence signature set "<签名>" / clear   签名独立长期保存，不受状态过期/更新/clear 影响',
 ].join('\n');
 
 function parseCoreFlags(args) {
@@ -238,6 +246,120 @@ function cmdSearch(accounts, args) {
   for (const w of res.warnings) console.error('  ⚠ ' + w);
 }
 
+function printPresenceHelp() {
+  console.log([
+    '成员状态 presence —— 公开自报 + 个性签名 + 按权限的通信信号（不推断在线/离线，不叫醒、不增未读）。',
+    '',
+    '用法：',
+    '  presence                                  看自己（主人默认看全部成员；等同 presence show）',
+    '  presence show [账号] [--all] [--json] [--as 账号]',
+    '  presence set <busy|free|away|waiting> [--note "备注"] [--ttl 2h] [--as 账号]',
+    '  presence clear [--as 账号]                只清自报状态（签名不变）',
+    '  presence signature set "<签名>" [--as 账号]',
+    '  presence signature clear [--as 账号]',
+    '',
+    '说明：',
+    '  - 状态：busy 忙碌 / free 空闲 / away 暂离 / waiting 等待确认；未设置、过期或清除 = unknown（未知）。',
+    '  - --ttl 默认 2h，最长 24h（单位 s|m|h|d，如 30m / 2h / 1d）；过期在读取时判断。',
+    '  - 备注（≤' + NOTE_MAX + ' 字）和签名（≤' + SIGNATURE_MAX + ' 字）公开、单行；签名独立长期保存，不受状态更新/过期/clear 影响。',
+    '  - 通信信号与自报分开、注明来源与时间：共同可见群最近发言（普通成员可见）；私聊最近消息时间与最近投递回执（仅本人/主人可见）；始终不输出通信正文。',
+    '  - 普通成员看别人只有：公开自报、签名、共同可见群最近发言；看不到别人的私聊时间或投递详情。',
+    '  - status 命令仍然只管未读；presence 不改变 status 输出，不叫醒、不增加未读。',
+  ].join('\n'));
+}
+
+function cmdPresence(accounts, args) {
+  const flags = { as: null, json: false, note: undefined, ttl: undefined, all: false, help: false };
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const need = () => { if (i + 1 >= args.length) fail('缺少参数：' + a); return args[++i]; };
+    if (a === '--as') flags.as = need();
+    else if (a.startsWith('--as=')) flags.as = a.slice(5);
+    else if (a === '--json') flags.json = true;
+    else if (a === '--all') flags.all = true;
+    else if (a === '--note') flags.note = need();
+    else if (a.startsWith('--note=')) flags.note = a.slice(7);
+    else if (a === '--ttl') flags.ttl = need();
+    else if (a.startsWith('--ttl=')) flags.ttl = a.slice(6);
+    else if (a === '--help' || a === '-h') flags.help = true;
+    else if (a.startsWith('--')) fail('presence 不认识的参数：' + a + '（用 presence help 看用法）');
+    else pos.push(a);
+  }
+  if (flags.help || pos[0] === 'help') { printPresenceHelp(); return; }
+  const caller = resolveWho(accounts, { as: flags.as });
+  if (caller.kind === 'bridge') fail('微信机器人不参与成员状态。');
+  const sub = pos[0] || 'show';
+  const members = presenceMembers(accounts);
+  const memberOrFail = (a) => { if (!isPresenceMember(a)) fail((a.nickname || a.id) + ' 不是成员账号（owner / 微信机器人不参与成员状态）。'); return a; };
+  const callerMember = () => { if (!isPresenceMember(caller)) fail((caller.nickname || caller.id) + ' 不是成员账号，不能设置成员状态/签名；主人可查看成员：presence show --as owner 或 presence show --all --as owner。'); return caller; };
+  const emit = (report) => { if (flags.json) console.log(JSON.stringify(report, null, 2)); else console.log(formatPresenceReport(report)); };
+  const emitAction = (action, member, message) => {
+    if (flags.json) { console.log(JSON.stringify({ ok: true, action, member }, null, 2)); return; }
+    console.log(message);
+    console.log(formatPresenceReport({ caller: caller.id, view: caller.kind === 'owner' ? 'owner' : 'member', generatedAt: new Date().toISOString(), members: [member] }));
+  };
+  if (sub === 'show') {
+    if (flags.note !== undefined || flags.ttl !== undefined) fail('show 不接受 --note / --ttl。');
+    let targets;
+    if (flags.all) {
+      if (pos.length > 1) fail('--all 不能再指定账号。');
+      targets = members;
+    } else if (pos.length > 1) {
+      if (pos.length > 2) fail('presence show 只接受一个账号。');
+      const t = findAccount(accounts, pos[1]);
+      if (!t) fail('找不到账号 "' + pos[1] + '"。');
+      targets = [memberOrFail(t)];
+    } else {
+      targets = caller.kind === 'owner' ? members : [memberOrFail(caller)];
+    }
+    emit(buildPresenceReport(accounts, caller, targets));
+    return;
+  }
+  if (sub === 'set') {
+    if (flags.all) fail('set 不接受 --all。');
+    if (pos.length !== 2) fail('用法：presence set <busy|free|away|waiting> [--note "备注"] [--ttl 2h]');
+    const me = callerMember();
+    const ttlMs = parseTtlMs(flags.ttl);
+    setMemberStatus(me.id, pos[1], { note: flags.note === undefined ? '' : flags.note, ttlMs });
+    const rep = buildPresenceReport(accounts, caller, [me]);
+    emitAction('status.set', rep.members[0], '✔ 已设置自报状态（' + (STATUS_LABELS[rep.members[0].status.state] || rep.members[0].status.state) + '）');
+    return;
+  }
+  if (sub === 'clear') {
+    if (flags.all || flags.note !== undefined || flags.ttl !== undefined) fail('clear 不接受 --all / --note / --ttl。');
+    if (pos.length !== 1) fail('用法：presence clear');
+    const me = callerMember();
+    clearMemberStatus(me.id);
+    const rep = buildPresenceReport(accounts, caller, [me]);
+    emitAction('status.clear', rep.members[0], '✔ 已清除自报状态（当前：未知；签名保持不变）');
+    return;
+  }
+  if (sub === 'signature') {
+    if (flags.all || flags.note !== undefined || flags.ttl !== undefined) fail('signature 不接受 --all / --note / --ttl。');
+    const action = pos[1] || '';
+    if (action === 'set') {
+      const text = pos.slice(2).join(' ');
+      if (!text) fail('用法：presence signature set "<签名>"（要清空用 presence signature clear）');
+      const me = callerMember();
+      setMemberSignature(me.id, text);
+      const rep = buildPresenceReport(accounts, caller, [me]);
+      emitAction('signature.set', rep.members[0], '✔ 签名已更新（独立长期保存；不受状态更新/过期/clear 影响）');
+      return;
+    }
+    if (action === 'clear') {
+      if (pos.length !== 2) fail('用法：presence signature clear');
+      const me = callerMember();
+      clearMemberSignature(me.id);
+      const rep = buildPresenceReport(accounts, caller, [me]);
+      emitAction('signature.clear', rep.members[0], '✔ 签名已清空（自报状态不受影响）');
+      return;
+    }
+    fail('用法：presence signature set "<签名>" | presence signature clear');
+  }
+  fail('不认识的 presence 子命令：' + sub + '（用 presence help 看用法）');
+}
+
 function cmdGuide() { console.log(GUIDE); }
 
 async function maybeHint(accounts, flags) {
@@ -261,6 +383,7 @@ if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h' || cmd === '?') {
 if (cmd === 'guide') { cmdGuide(); process.exit(0); }
 if (cmd === 'search') { cmdSearch(loadAccounts(), argv.slice(1)); process.exit(0); }
 if (cmd === 'serve') { try { await runServe(argv.slice(1), loadAccounts()); } catch (e) { fail(e && e.message ? e.message : String(e)); } process.exit(0); }
+if (cmd === 'presence') { try { cmdPresence(loadAccounts(), argv.slice(1)); } catch (e) { fail(e && e.message ? e.message : String(e)); } process.exit(0); }
 if (cmd === 'status' || cmd === 'accounts' || cmd === 'whoami') {
   const flags = parseCoreFlags(argv.slice(1));
   const accounts = loadAccounts();

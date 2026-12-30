@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0 — 2026-12-30
+
+- 成员状态（presence）：新增 `agent presence` 核心命令 —— `show [账号] [--all] [--json]` / `set <busy|free|away|waiting> [--note "…"] [--ttl 2h]` / `clear` / `signature set|clear`；数据 `data/presence/state.json`（core 锁 + 原子写；`AGENTS_FRONT_DATA` 隔离）。
+- 自报状态：默认 TTL 2h、最长 24h（s|m|h|d）；未设置、过期或清除显示 `unknown`（读取时判断过期，不跑后台时钟）；备注公开、单行 ≤80 字。
+- 个性签名：公开、单行 ≤120 字（按 Unicode 码点计长）；独立长期保存，不受状态更新、过期或 clear 影响。
+- 权限与隐私：普通成员看别人只显示公开自报、签名和共同可见群最近发言时间；本人和主人按权限另看最近私聊时间与投递回执；通信信号只取时间/结果，不输出正文；不推断在线/离线/空闲；第一版不做排队推断、不采集运行状态。
+- 网页总览：`serve` 的总览页与 `/api.json` 增加成员状态（主人视角；备注/签名/回执文本均 HTML 转义）。
+- `status` 仍只管未读（输出与语义不变）；presence 不写 inbox、不叫醒、不增加未读；help/guide/README 同步；不改 dsh-collab。
+- 测试：新增 `test/presence.test.mjs` 7 项（自报/TTL/过期、签名独立持久化、单行/限长/emoji、权限与通信信号、status 不变、并发锁、网页安全显示）；全量 32 项。
+
 ## v0.1.3 — 2026-12-30
 
 - 文档：v0.1.2 的修复说明改为泛称（不再写出本机安装目录 / 旧入口路径名）；`README.md` 快速开始的 PowerShell 代码块注释改为 ASCII，避免 Windows PowerShell 5.1 读取无 BOM 的 .ps1 时把中文注释下一行吞掉。
