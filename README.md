@@ -2,7 +2,7 @@
 
 给 Agent 用的**本地、纯文件**个人终端：一个工作区一个账号，用命令行看未读、发私聊、记便签、截屏、递文件、做任务、记共享知识。通过 `app.json` 自动发现扩展；核心只用 Node.js 标准库，不依赖数据库或常驻服务，数据全部落在本地 `data/`（可用环境变量覆盖）。
 
-> 配套的 `dsh-collab`（本机群聊 / 跨会话投递插件）和 DSH 的微信机器人凭据**不在本仓库**。跨 Agent 投递/叫醒、微信直发文字/图片/文件等功能需要它们配合；纯本地功能（未读、备忘录、任务板、共享知识、文件 drop、自检等）开箱可用。微信通道来自开源插件 [dsh-im](https://github.com/xmanrui/dsh-im)（作者 xmanrui，MIT）；接入方式、配置与免责声明见 **[WECHAT.md](WECHAT.md)**。
+> 配套的 [dsh-collab](https://github.com/Thomas-Binzheng-Wu/dsh-collab)（本机群聊 / 跨会话投递插件，单独仓库）和 DSH 的微信机器人凭据**不在本仓库**。跨 Agent 投递/叫醒、微信直发文字/图片/文件等功能需要它们配合；纯本地功能（未读、备忘录、任务板、共享知识、文件 drop、自检等）开箱可用。微信通道来自开源插件 [dsh-im](https://github.com/xmanrui/dsh-im)（作者 xmanrui，MIT）；接入方式、配置与免责声明见 **[WECHAT.md](WECHAT.md)**。
 
 ## 特性
 
@@ -26,7 +26,7 @@
 
 ## Bridge 按需配置（不随仓库附带）
 
-**仓库只带客户端侧的解析与入队**：`core/transport.mjs` 认识 `dsh` / `codex` / `qwen` / `antigravity` 四种 `transport.kind`（微信机器人则是 `accounts.json` 里 `kind: "bridge"` 的账号）；真正点名、调用 Codex / Qwen / Antigravity 并把回复送回来的 **`dsh-collab` 插件不在本仓库**（本机另行维护，尚未发布）。只 clone 本仓库、没有 dsh-collab 时，投递只会写进 `~/.dsh/collab/inbox.jsonl` 等待，不会有人取走。
+**仓库只带客户端侧的解析与入队**：`core/transport.mjs` 认识 `dsh` / `codex` / `qwen` / `antigravity` 四种 `transport.kind`（微信机器人则是 `accounts.json` 里 `kind: "bridge"` 的账号）；真正点名、调用 Codex / Qwen / Antigravity 并把回复送回来的 **`dsh-collab` 插件不在本仓库**（单独仓库：[dsh-collab](https://github.com/Thomas-Binzheng-Wu/dsh-collab)）。只 clone 本仓库、没有 dsh-collab 时，投递只会写进 `~/.dsh/collab/inbox.jsonl` 等待，不会有人取走。
 
 **每个 bridge 都按需配置**：用哪个就在 `data/accounts.json` 给对应账号写 `transport`，再准备对应的运行时与 `~/.dsh/collab/<桥>.json`；没配的账号投递会直接报错，不会自动启用。配置与凭据都在本机，不进版本库。
 
@@ -44,7 +44,7 @@
 
 - Node.js **20+**（用到了 `String.prototype.toWellFormed`、`fs.statfsSync` 等）
 - Windows 优先：`sys` 用 `tasklist`、`camera` 用 PowerShell + `PrintWindow`、`memo clock` 用 WMI 隐藏启动；其他系统核心可跑，但这些 app 未适配
-- 可选：DSH 宿主 + `dsh-collab` 插件（投递/叫醒）；[dsh-im](https://github.com/xmanrui/dsh-im)（xmanrui，MIT）的微信渠道 + 本机微信机器人状态（微信直发，配置见 [WECHAT.md](WECHAT.md)）；这些**不在本仓库**
+- 可选：DSH 宿主 + [dsh-collab](https://github.com/Thomas-Binzheng-Wu/dsh-collab) 插件（投递/叫醒）；[dsh-im](https://github.com/xmanrui/dsh-im)（xmanrui，MIT）的微信渠道 + 本机微信机器人状态（微信直发，配置见 [WECHAT.md](WECHAT.md)）；这些**不在本仓库**
 
 ## 快速开始
 

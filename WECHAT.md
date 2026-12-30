@@ -27,7 +27,7 @@
 - 主人在微信里给机器人发消息 → dsh-im 收到 → 投进它绑定的 DSH 会话（「微信机器人」）→ 会话里的模型按你写的规则（例如“给 alice：…” → 调 `agent.mjs owner-to alice "…"`）→ 本仓库的 `owner-to` 写本地私聊记录，再按目标账号的 `transport` 投递。**微信机器人的提示词 / 规则不在本仓库**，由你自己在 DSH 会话里配置（本机做法是在机器人工作区的 `AGENTS.md` 里写路由规则）。
 
 **本仓库提供**：`wechat` app 命令（`to-owner` / `owner-to` / `dm-to` / 私聊 / 朋友圈 / 静默时段）、`weixin-send.mjs` 直发、静默队列补发、`sys` 里的微信自检。
-**本仓库不提供**：dsh-im、微信机器人账号 / 凭据、机器人的 DSH 会话与提示词、`dsh-collab` 投递插件（本机群聊 / 跨会话投递，另行维护，未随本仓库发布）。
+**本仓库不提供**：dsh-im、微信机器人账号 / 凭据、机器人的 DSH 会话与提示词、`dsh-collab` 投递插件（本机群聊 / 跨会话投递，单独仓库：[dsh-collab](https://github.com/Thomas-Binzheng-Wu/dsh-collab)，MIT；安装与配置见其 README）。
 
 **依赖关系**：微信机器人通道 = dsh-im（扫码绑定、收发消息）；消息的投递 / 叫醒（`to-owner` 文字进机器人会话、`owner-to` / `dm-to` 投给其他 Agent、机器人规则里的转发）= dsh-collab 的 rooms / inbox；图片 / 文件直发（`to-owner --image`、`drop … owner`）与静默补发 = dsh-im 的 `weixin-api`（不经过 dsh-collab；但 `to-owner` 入队前仍会检查 dsh-collab 的房间表）。两套都需要各自配置，缺哪个对应能力就用不了。
 
@@ -37,7 +37,7 @@
 
 1. **安装 dsh-im 并扫码绑定微信机器人**：按 [dsh-im README](https://github.com/xmanrui/dsh-im#readme) 安装插件，在 DSH 的微信渠道里用手机微信扫码绑定机器人。dsh-im 会把配置写到 `~/.dsh/integrations/dsh-weixin/config.json`（`accounts[]`：`botId`、`accountId`、`tokenRef`、`ownerUserId`、`baseUrl` 等），状态写到 `~/.dsh/integrations/dsh-weixin/accounts/<botId>/state.json`，机器人 token 只存在 DSH 凭据存储（`~/.dsh/.credentials.yaml` 的引用或环境变量）里。
 2. **让主人先给机器人发一条微信消息**：发送需要主人的 `contextToken`，它由 dsh-im 在处理主人来信时写入 `state.json`（`contextTokens.users.<ownerUserId>`）。没收到过主人消息时，`weixin-send` 会报「微信通道里没有可用的主人上下文」。
-3. **准备 DSH 端的「微信机器人」会话与投递**（dsh-collab，另行配置）：本仓库的 `to-owner` 需要 `data/wechat/bridge.json`（**不进 Git**）：
+3. **准备 DSH 端的「微信机器人」会话与投递**（[dsh-collab](https://github.com/Thomas-Binzheng-Wu/dsh-collab)，另行安装配置）：本仓库的 `to-owner` 需要 `data/wechat/bridge.json`（**不进 Git**）：
 
    ```json
    {
