@@ -129,6 +129,7 @@ npm test
 - **作者**：Thomas-Binzheng-Wu（MIT，见 [LICENSE](LICENSE)）。
 - **第三方**：微信通道通过开源插件 [dsh-im](https://github.com/xmanrui/dsh-im)（作者 **xmanrui**，MIT）实现；本仓库不包含 dsh-im，运行时读取其本机配置 / 状态并调用其 `weixin-api`。本项目与腾讯 / 微信官方**没有关联**，不是官方产品；微信接入的配置、使用边界和免责声明见 [WECHAT.md](WECHAT.md)。
 - 本项目按 MIT 许可「按原样」提供，不附带任何担保；使用风险由使用者自行承担。
+- 特别鸣谢：阿衡（Aheng）
 
 ## License
 
