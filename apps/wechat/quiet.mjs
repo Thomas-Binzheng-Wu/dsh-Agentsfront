@@ -22,9 +22,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { WECHAT_DATA } from '../../core/paths.mjs';
+import { fileURLToPath } from 'node:url';
 import { acquireLock, releaseLock, readLockOwner } from '../../core/lock.mjs';
 import { sendWeixinText, sendWeixinImageBytes, splitWeixinText, currentWeixinContextInfo } from './weixin-send.mjs';
 
+const AGENT_CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'agent.mjs');
 const CONFIG_PATH = path.join(WECHAT_DATA, 'quiet-hours.json');
 const QUEUE_PATH = path.join(WECHAT_DATA, 'quiet-queue.jsonl');
 const FILES_DIR = path.join(WECHAT_DATA, 'quiet-files');
@@ -424,12 +426,12 @@ export async function flushQuietQueue({ now = new Date(), sendText, sendImages, 
         if (!pv.ok) return { flushed: false, uncertain: true, error: '待确认状态不合法：' + pv.error + '；批次保留停发', count: 0, warnings, failures };
         const p = progress.pending;
         const desc = p.kind === 'text' ? ('文字块 #' + (p.index + 1)) : ('图片 ' + p.key);
-        return { flushed: false, uncertain: true, error: '上一次补发在确认前中断/落盘失败，' + desc + ' 的结果未知，批次保留停发；核对后用 node E:/AgentsFront/agent.mjs wechat quiet ack sent 或 ack retry 处理', count: 0, warnings, failures };
+        return { flushed: false, uncertain: true, error: '上一次补发在确认前中断/落盘失败，' + desc + ' 的结果未知，批次保留停发；核对后用 node "' + AGENT_CLI_PATH + '" wechat quiet ack sent 或 ack retry 处理', count: 0, warnings, failures };
       }
       // 额度异常（跨重启保留）：只能人工 unblock。
       if (progress.quotaAnomaly) {
         const qa = progress.quotaAnomaly;
-        return { flushed: false, quotaAnomaly: true, quotaPaused: false, quotaJustSet: false, error: '同一未完成项在新来信后仍被微信拒绝（providerCode=-2；来信 seq=' + (qa.seq === null || qa.seq === undefined ? '未知' : qa.seq) + '），疑似异常；批次/进度/快照保留待人工复核，确认后运行 node E:/AgentsFront/agent.mjs wechat quiet unblock 清除等待状态', count: 0, warnings, failures };
+        return { flushed: false, quotaAnomaly: true, quotaPaused: false, quotaJustSet: false, error: '同一未完成项在新来信后仍被微信拒绝（providerCode=-2；来信 seq=' + (qa.seq === null || qa.seq === undefined ? '未知' : qa.seq) + '），疑似异常；批次/进度/快照保留待人工复核，确认后运行 node "' + AGENT_CLI_PATH + '" wechat quiet unblock 清除等待状态', count: 0, warnings, failures };
       }
       if (progress.quotaWait) {
         const qw = progress.quotaWait;
@@ -459,7 +461,7 @@ export async function flushQuietQueue({ now = new Date(), sendText, sendImages, 
       const kindDesc = info.kind === 'image' ? ('图片 ' + (info.key || '')) : ('文字块 #' + (Number.isInteger(info.index) ? info.index + 1 : '?'));
       const where = '来信 seq=' + (info.seq === null || info.seq === undefined ? '未知' : info.seq) + (info.messageTimeMs === null || info.messageTimeMs === undefined ? '' : '（messageTimeMs=' + info.messageTimeMs + '）');
       const common = { flushed: false, quotaJustSet: true, count: 0, warnings, failures, textSent: progress.textDone };
-      if (anomaly) return { ...common, quotaAnomaly: true, quotaPaused: false, error: '同一未完成项在新来信后仍被微信拒绝（providerCode=-2；' + kindDesc + '；' + where + '），疑似异常；批次/进度/快照保留待人工复核，确认后运行 node E:/AgentsFront/agent.mjs wechat quiet unblock 清除等待状态：' + errText };
+      if (anomaly) return { ...common, quotaAnomaly: true, quotaPaused: false, error: '同一未完成项在新来信后仍被微信拒绝（providerCode=-2；' + kindDesc + '；' + where + '），疑似异常；批次/进度/快照保留待人工复核，确认后运行 node "' + AGENT_CLI_PATH + '" wechat quiet unblock 清除等待状态：' + errText };
       return { ...common, quotaPaused: true, quotaAnomaly: false, error: '疑似微信回复额度耗尽（providerCode=-2；' + kindDesc + '；' + where + '），已暂停并保留批次/进度/快照；等主人新来信（来信序号变化）后再续：' + errText };
     };
     // 4) 文字分块：先写 pending → 发 → 成功再写 textDone。任何进度写失败都停发并保留批次。

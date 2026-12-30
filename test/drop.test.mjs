@@ -6,7 +6,7 @@ import path from 'node:path'
 import { spawnSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-// 2026-12-29：drop（文件中转站）本地最小版 —— 用隔离数据根，不碰真实 E:\AgentsFront\data
+// 2026-12-29：drop（文件中转站）本地最小版 —— 用隔离数据根，不碰真实 data 目录
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent.mjs')
 
 function makeEnv() {

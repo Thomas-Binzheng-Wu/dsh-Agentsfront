@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Agents 前端 —— 本地 Agent 的个人终端入口。
 // 核心：身份（accounts / whoami）、未读（status）、扩展（apps/*，app.json 自动发现）；微信是第一个 app。
-// 数据：E:\AgentsFront\data（可用环境变量 AGENTS_FRONT_DATA 覆盖）。
+// 数据：<仓库目录>\data（可用环境变量 AGENTS_FRONT_DATA 覆盖）。
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { AGENT_CLI, DATA_ROOT } from './core/paths.mjs';

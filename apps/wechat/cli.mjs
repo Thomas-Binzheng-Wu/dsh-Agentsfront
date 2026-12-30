@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Agents 微信 v0 —— 本地「账号 + 主人私聊」。
 // 不是微信本身：微信那一侧由 dsh-im（@xmanrui/dsh-im 的微信通道）和
-// 「微信机器人」会话（E:\DSWechat\AGENTS.md）负责；这里只做本地文件部分。
+// 「微信机器人」会话（它自己的规则文件）负责；这里只做本地文件部分。
 //
 // 数据：
 //   data/accounts.json   账号（一个工作区一个号；昵称 + 群备注）
@@ -22,7 +22,7 @@ import {
 } from '../../core/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const FRONT_ROOT = path.resolve(HERE, '..', '..');            // E:\AgentsFront
+const FRONT_ROOT = path.resolve(HERE, '..', '..');
 const CLI = path.join(FRONT_ROOT, 'agent.mjs');               // 提示里的规范入口
 const DATA_ROOT = process.env.AGENTS_FRONT_DATA ? path.resolve(process.env.AGENTS_FRONT_DATA) : path.join(FRONT_ROOT, 'data');
 const DATA_DIR = path.join(DATA_ROOT, 'wechat');

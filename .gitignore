@@ -13,6 +13,8 @@ node_modules/
 .agentsfront/
 .env
 .env.*
+# 由 memo clock autostart on 生成（含本机路径，不入库）
+/apps/memo/clock-autostart.vbs
 # 系统 / 编辑器
 /%SystemDrive%/
 .DS_Store
