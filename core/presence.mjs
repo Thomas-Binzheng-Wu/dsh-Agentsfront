@@ -36,7 +36,7 @@ export function presenceMembers(accounts) {
 // 单行文本校验：先拒绝换行/控制字符（含首尾），再 trim、按 Unicode 码点计长（emoji 不会被切坏）。
 export function cleanSingleLine(value, label, max) {
   if (typeof value !== 'string') throw new Error(label + '只能是文本。');
-  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) throw new Error(label + '只能是一行，不能包含换行或控制字符。');
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value)) throw new Error(label + '只能是一行，不能包含换行、行分隔符或控制字符。');
   const text = value.trim();
   if (Array.from(text).length > max) throw new Error(label + '太长（最多 ' + max + ' 个字，当前 ' + Array.from(text).length + ' 个）。');
   return text;
@@ -56,6 +56,32 @@ export function parseTtlMs(input) {
 
 function emptyStore() { return { version: 1, members: {} }; }
 
+function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+
+// 坏数据拒写保原件：版本必须 1；members 必须是对象；每条记录/status/signature 结构合法才继续。
+export function validatePresenceStore(store) {
+  if (!isPlainObject(store)) throw new Error('成员状态文件格式不对（顶层必须是对象）：' + PRESENCE_STORE_PATH);
+  if (store.version !== 1) throw new Error('成员状态文件版本不支持（只接受 version:1，当前 ' + JSON.stringify(store.version) + '）：' + PRESENCE_STORE_PATH);
+  if (!isPlainObject(store.members)) throw new Error('成员状态文件格式不对（members 必须是对象）：' + PRESENCE_STORE_PATH);
+  for (const [id, rec] of Object.entries(store.members)) {
+    if (!isPlainObject(rec)) throw new Error('成员状态文件记录格式不对（members.' + id + ' 必须是对象）：' + PRESENCE_STORE_PATH);
+    if (Object.prototype.hasOwnProperty.call(rec, 'status')) {
+      const st = rec.status;
+      if (!isPlainObject(st)) throw new Error('成员状态文件记录格式不对（members.' + id + '.status 必须是对象）：' + PRESENCE_STORE_PATH);
+      if (!STATUS_STATES.includes(st.state)) throw new Error('成员状态文件记录格式不对（members.' + id + '.status.state 不合法）：' + PRESENCE_STORE_PATH);
+      if (typeof st.updatedAt !== 'string' || finiteOrNull(st.updatedAt) === null) throw new Error('成员状态文件记录格式不对（members.' + id + '.status.updatedAt 不合法）：' + PRESENCE_STORE_PATH);
+      if (typeof st.expiresAt !== 'string' || finiteOrNull(st.expiresAt) === null) throw new Error('成员状态文件记录格式不对（members.' + id + '.status.expiresAt 不合法）：' + PRESENCE_STORE_PATH);
+      if (st.note !== null && st.note !== undefined && typeof st.note !== 'string') throw new Error('成员状态文件记录格式不对（members.' + id + '.status.note 必须是字符串或 null）：' + PRESENCE_STORE_PATH);
+    }
+    if (Object.prototype.hasOwnProperty.call(rec, 'signature')) {
+      const sg = rec.signature;
+      if (!isPlainObject(sg)) throw new Error('成员状态文件记录格式不对（members.' + id + '.signature 必须是对象）：' + PRESENCE_STORE_PATH);
+      if (typeof sg.text !== 'string' || !sg.text) throw new Error('成员状态文件记录格式不对（members.' + id + '.signature.text 必须是非空字符串）：' + PRESENCE_STORE_PATH);
+      if (typeof sg.updatedAt !== 'string' || finiteOrNull(sg.updatedAt) === null) throw new Error('成员状态文件记录格式不对（members.' + id + '.signature.updatedAt 不合法）：' + PRESENCE_STORE_PATH);
+    }
+  }
+}
+
 export function readPresenceStore() {
   let raw;
   try { raw = fs.readFileSync(PRESENCE_STORE_PATH, 'utf8'); }
@@ -65,9 +91,7 @@ export function readPresenceStore() {
   }
   let j;
   try { j = JSON.parse(raw); } catch { throw new Error('成员状态文件不是合法 JSON：' + PRESENCE_STORE_PATH); }
-  if (!j || typeof j !== 'object' || Array.isArray(j) || !j.members || typeof j.members !== 'object' || Array.isArray(j.members)) {
-    throw new Error('成员状态文件格式不对（需要 {"version":1,"members":{...}}）：' + PRESENCE_STORE_PATH);
-  }
+  validatePresenceStore(j);
   return j;
 }
 
@@ -86,8 +110,8 @@ function updatePresenceStore(mutator) {
   if (!token) throw new Error('成员状态文件被占用（state.lock 5 秒没拿到）；稍后再试。');
   try {
     const store = readPresenceStore();
-    if (!store.members || typeof store.members !== 'object' || Array.isArray(store.members)) throw new Error('成员状态文件格式不对（members 不是对象）：' + PRESENCE_STORE_PATH);
     mutator(store);
+    validatePresenceStore(store);
     writeStoreAtomic(store);
   } finally { releaseLock(PRESENCE_LOCK_DIR, token); }
 }
@@ -191,25 +215,45 @@ function normPath(p) {
   try { return path.resolve(String(p)).replace(/[\\/]+$/, '').toLowerCase(); }
   catch { return String(p === undefined || p === null ? '' : p).toLowerCase(); }
 }
-function accountKeys(acc) {
-  const s = new Set();
-  for (const x of [acc.id, acc.nickname, ...(Array.isArray(acc.aliases) ? acc.aliases : [])]) {
-    if (x !== undefined && x !== null && String(x).trim()) s.add(String(x).toLowerCase());
+function resolveMemberAccount(member, members) {
+  if (!member || typeof member !== 'object') return null;
+  const kind = member.kind;
+  if (kind === 'session') {
+    const sid = typeof member.sessionId === 'string' ? member.sessionId.trim() : '';
+    if (sid) {
+      const bySid = members.filter((a) => typeof a.sessionId === 'string' && a.sessionId.trim() === sid);
+      if (bySid.length > 1) return null; // 强标识冲突：不授权
+      if (bySid.length === 1) return bySid[0];
+    }
+    const cwd = typeof member.cwd === 'string' ? member.cwd.trim() : '';
+    if (cwd) {
+      const byWs = members.filter((a) => typeof a.workspace === 'string' && a.workspace.trim() && normPath(a.workspace) === normPath(cwd));
+      if (byWs.length > 1) return null; // 工作区歧义：不授权
+      if (byWs.length === 1) {
+        const acc = byWs[0];
+        const accSid = typeof acc.sessionId === 'string' ? acc.sessionId.trim() : '';
+        if (sid && accSid && accSid !== sid) return null; // sessionId 与工作区指向冲突：不授权
+        return acc;
+      }
+    }
+    return null;
   }
-  return s;
-}
-function memberMatchesAccount(member, acc) {
-  if (!member || !acc) return false;
-  if (member.kind === 'session') {
-    if (acc.sessionId && member.sessionId && String(acc.sessionId) === String(member.sessionId)) return true;
-    if (acc.workspace && member.cwd && normPath(acc.workspace) === normPath(member.cwd)) return true;
+  if (kind === 'codex' || kind === 'qwen' || kind === 'antigravity') {
+    const target = String(member.target || 'primary');
+    const byTarget = members.filter((a) => {
+      const t = a.transport && typeof a.transport === 'object' ? a.transport : {};
+      return t.kind === kind && String(t.target || 'primary') === target;
+    });
+    if (byTarget.length > 1) return null; // kind+target 冲突：不授权
+    if (byTarget.length === 1) return byTarget[0];
+    const cwd = typeof member.cwd === 'string' ? member.cwd.trim() : '';
+    if (cwd) {
+      const byWs = members.filter((a) => typeof a.workspace === 'string' && a.workspace.trim() && normPath(a.workspace) === normPath(cwd));
+      if (byWs.length === 1) return byWs[0];
+    }
+    return null;
   }
-  if (member.kind === 'codex' || member.kind === 'qwen' || member.kind === 'antigravity') {
-    const t = acc.transport || {};
-    if (t.kind === member.kind && String(t.target || 'primary') === String(member.target || 'primary')) return true;
-  }
-  const keys = accountKeys(acc);
-  return [member.alias, member.label].some((x) => x && keys.has(String(x).toLowerCase()));
+  return null;
 }
 function readJsonl(file) {
   let raw;
@@ -222,6 +266,12 @@ function readJsonl(file) {
   return out;
 }
 function isGroupRoomId(id) { return !!id && id !== 'owner-dm' && !String(id).startsWith('owner-to-'); }
+function addSenderName(map, name, accountId) {
+  const nm = typeof name === 'string' ? name.trim().toLowerCase() : '';
+  if (!nm) return;
+  if (map.has(nm) && map.get(nm) !== accountId) map.set(nm, null);
+  else if (!map.has(nm)) map.set(nm, accountId);
+}
 function loadGroupRooms(accounts) {
   let rooms = [];
   try { const j = JSON.parse(fs.readFileSync(ROOMS_PATH, 'utf8')); rooms = Array.isArray(j.rooms) ? j.rooms : []; } catch { return []; }
@@ -234,14 +284,22 @@ function loadGroupRooms(accounts) {
     const list = [];
     const seen = new Set();
     for (const m of (Array.isArray(room.members) ? room.members : [])) {
-      const acc = members.find((a) => memberMatchesAccount(m, a));
+      const acc = resolveMemberAccount(m, members);
       if (!acc || seen.has(acc.id)) continue;
       seen.add(acc.id);
-      const names = accountKeys(acc);
-      for (const x of [m.alias, m.label]) if (x && String(x).trim()) names.add(String(x).toLowerCase());
-      list.push({ accountId: acc.id, names });
+      list.push({
+        accountId: acc.id,
+        alias: m && typeof m.alias === 'string' ? m.alias.trim() : '',
+        label: m && typeof m.label === 'string' ? m.label.trim() : '',
+      });
     }
-    out.push({ id, memberIds: new Set(list.map((x) => x.accountId)), members: list });
+    // 发言人按房间内唯一身份解析：alias/label 归一化后，一个名字命中多个成员 → 记为 null（归属不明，不算给任何人）
+    const senderByName = new Map();
+    for (const mm of list) {
+      if (mm.alias) addSenderName(senderByName, mm.alias, mm.accountId);
+      if (mm.label && mm.label.toLowerCase() !== mm.alias.toLowerCase()) addSenderName(senderByName, mm.label, mm.accountId);
+    }
+    out.push({ id, memberIds: new Set(list.map((x) => x.accountId)), senderByName });
   }
   return out;
 }
@@ -256,10 +314,10 @@ function groupLastSpokeMs(target, caller, visibility, rooms, messages) {
     if (!room) continue;
     const ms = finiteOrNull(m.at);
     if (ms === null) continue;
-    const from = String(m.from || '').toLowerCase();
+    const from = String(m.from || '').trim().toLowerCase();
     if (!from) continue;
-    const info = room.members.find((x) => x.accountId === target.id);
-    if (!info || !info.names.has(from)) continue;
+    const senderId = room.senderByName.get(from);
+    if (!senderId || senderId !== target.id) continue;
     if (max === null || ms > max) max = ms;
   }
   return max;
@@ -284,6 +342,38 @@ function privateLastMs(accountId) {
   }
   return max;
 }
+const DELIVERY_MESSAGES = {
+  ok: '已投递（有消费回执）',
+  'already-delivered': '已分发（重复尝试已跳过）',
+  'in-flight': '状态未知（同一投递的另一次尝试进行中）',
+  unknown: '状态未知（投递结果不确定）',
+  error: '状态未知（分发过程异常）',
+  'dispatch-failed': '投递失败（分发未成功）',
+  'no-room': '投递失败（房间不存在）',
+  expired: '投递失败（积压超过 10 分钟）',
+  'no-target': '投递失败（没有可投递的目标）',
+  other: '投递失败（原因未知）',
+};
+
+// 只输出白名单 outcome / code / 固定说明；不回传原始 reason/error（可能含消息正文）
+export function classifyDeliveryReceipt(receipt) {
+  const r = receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
+  if (!r) return { outcome: 'unknown', code: 'unknown', message: DELIVERY_MESSAGES.unknown };
+  const reason = typeof r.reason === 'string' ? r.reason : '';
+  if (reason === 'already-delivered') return { outcome: 'skipped', code: 'already-delivered', message: DELIVERY_MESSAGES['already-delivered'] };
+  if (r.unknown === true || reason === 'in-flight' || reason === 'unknown' || reason === 'error') {
+    const code = (reason === 'in-flight' || reason === 'unknown' || reason === 'error') ? reason : 'unknown';
+    return { outcome: 'unknown', code, message: DELIVERY_MESSAGES[code] };
+  }
+  if (r.ok === true) return { outcome: 'delivered', code: 'ok', message: DELIVERY_MESSAGES.ok };
+  if (r.ok === false) {
+    const failedCodes = ['dispatch-failed', 'no-room', 'expired', 'no-target'];
+    const code = failedCodes.includes(reason) ? reason : 'other';
+    return { outcome: 'failed', code, message: DELIVERY_MESSAGES[code] };
+  }
+  return { outcome: 'unknown', code: 'unknown', message: DELIVERY_MESSAGES.unknown };
+}
+
 function lastDeliveryTo(accountId) {
   const room = 'owner-to-' + accountId;
   let best = null; let bestMs = -Infinity;
@@ -294,13 +384,8 @@ function lastDeliveryTo(accountId) {
     bestMs = ms; best = r;
   }
   if (!best) return null;
-  return {
-    at: iso(bestMs),
-    ok: best.ok === true ? true : best.ok === false ? false : null,
-    reason: typeof best.reason === 'string' && best.reason ? clipText(best.reason, 120) : null,
-    error: typeof best.error === 'string' && best.error ? clipText(best.error, 160) : null,
-    source: SOURCE_RECEIPTS,
-  };
+  const summary = classifyDeliveryReceipt(best);
+  return { at: iso(bestMs), outcome: summary.outcome, code: summary.code, message: summary.message, source: SOURCE_RECEIPTS };
 }
 
 export function memberVisibility(caller, target) {
@@ -365,11 +450,7 @@ function commLines(m) {
     out.push('  通信：私聊最近消息 ' + (c.privateLastMessage ? localTime(c.privateLastMessage.at) + '（来源：' + c.privateLastMessage.source + '；时间 ' + localTime(c.privateLastMessage.at) + '）' : '—（来源：' + SOURCE_DM + '）'));
     const d = c.lastDelivery;
     if (!d) out.push('  通信：最近投递 —（来源：' + SOURCE_RECEIPTS + '）');
-    else {
-      const outcome = d.ok === true ? '成功' : d.ok === false ? '失败' : '状态未知';
-      const extra = d.reason ? '（' + d.reason + '）' : (d.error ? '（' + d.error + '）' : '');
-      out.push('  通信：最近投递 ' + outcome + extra + ' · ' + localTime(d.at) + '（来源：' + d.source + '；时间 ' + localTime(d.at) + '）');
-    }
+    else out.push('  通信：最近投递 ' + d.message + ' · ' + localTime(d.at) + '（来源：' + d.source + '；时间 ' + localTime(d.at) + '）');
   }
   return out;
 }

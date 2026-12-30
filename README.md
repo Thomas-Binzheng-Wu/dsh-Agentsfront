@@ -107,6 +107,10 @@ node agent.mjs presence signature clear --as alice
 - 备注和签名都是单行、公开；备注 ≤80 字、签名 ≤120 字（按 Unicode 码点计）。签名独立长期保存（`data/presence/state.json`），不受状态更新、过期或 `clear` 影响。
 - 自报与通信信号**分开显示并注明来源/时间，不推断在线、离线或空闲**。普通成员看别人只能看到公开自报、签名和**共同可见群**的最近发言时间；本人和主人可另看最近的私聊时间与投递回执；所有通信信号只显示时间/结果，**不输出正文**。
 - 第一版不做排队推断、不采集运行状态（DSH / Codex / Qwen / Antigravity 的运行态后续另做适配）。
+- 共同群判断与发言人归属只按强标识唯一解析：成员先按唯一 `sessionId`（或 `kind + target`），再退回唯一工作区；冲突/歧义一律不授权。群消息的 `from` 只有在房间内唯一对应一个成员时才计入，换账号顺序不影响结果。
+- 通信回执只显示白名单结果与固定说明（`已投递` / `状态未知` / `已分发（重复尝试已跳过）` / `投递失败` 等）；`unknown`/`in-flight` 保留为未知、`already-delivered` 标为跳过，**不回传原始 `reason`/`error` 文本**。
+- 备注/签名拒绝换行、`U+2028`/`U+2029` 行分隔符与控制字符。`data/presence/state.json` 校验 `version:1` 与成员记录结构；坏数据拒写并保留原件。
+- **本机可信视角**：`--as <账号>` 只是选择以谁的身份查看/写入，没有独立身份认证；`presence show` 的成员/本人/主人权限按 `--as` 或当前目录身份判定。`serve` 总览页与 `/api.json` 是本机主人视角，同样没有独立认证——只监听 127.0.0.1，别当公网服务用。
 - 数据只在 `data/presence/`（`AGENTS_FRONT_DATA` 隔离）；并发写用 core 锁 + 原子替换；不写 dsh-collab 的队列、不叫醒、不增加未读；`status` 的输出与语义保持不变。
 
 ## 目录结构
@@ -136,7 +140,7 @@ npm test
 # 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs
 ```
 
-当前 32 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 7 + sys 2 + task 4 + kb 4）。
+当前 35 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 10 + sys 2 + task 4 + kb 4）。
 
 ## 版本与发布
 

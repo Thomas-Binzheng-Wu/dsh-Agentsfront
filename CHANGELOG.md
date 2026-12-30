@@ -8,7 +8,8 @@
 - 权限与隐私：普通成员看别人只显示公开自报、签名和共同可见群最近发言时间；本人和主人按权限另看最近私聊时间与投递回执；通信信号只取时间/结果，不输出正文；不推断在线/离线/空闲；第一版不做排队推断、不采集运行状态。
 - 网页总览：`serve` 的总览页与 `/api.json` 增加成员状态（主人视角；备注/签名/回执文本均 HTML 转义）。
 - `status` 仍只管未读（输出与语义不变）；presence 不写 inbox、不叫醒、不增加未读；help/guide/README 同步；不改 dsh-collab。
-- 测试：新增 `test/presence.test.mjs` 7 项（自报/TTL/过期、签名独立持久化、单行/限长/emoji、权限与通信信号、status 不变、并发锁、网页安全显示）；全量 32 项。
+- 复核修复（白龙复核不通过后）：共同群/发言人只按强标识（唯一 sessionId、kind+target，再唯一工作区）解析，别名歧义不授权，换账号顺序结果一致；投递回执改为白名单结果码 + 固定说明，`unknown`/`in-flight` 保留为状态未知、`already-delivered` 标为已分发跳过，不回传原始 reason/error；备注/签名拒绝 U+2028/U+2029；`state.json` 校验版本与记录结构，坏数据拒写保原件；README/help 说明 `--as` 只是本机可信视角选择（无独立身份认证），`serve`/`/api.json` 是本机主人视角。
+- 测试：新增 `test/presence.test.mjs` 10 项（自报/TTL/过期、签名独立持久化、单行/限长/emoji、权限与通信信号、status 不变、并发锁、群成员强标识与换序/歧义、回执白名单与未知/跳过、state 坏数据拒写保原件、网页安全显示）；全量 35 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 10 + sys 2 + task 4 + kb 4）。
 
 ## v0.1.3 — 2026-12-30
 

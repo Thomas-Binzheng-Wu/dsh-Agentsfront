@@ -192,9 +192,7 @@ function renderHtml(d) {
         const del = c.lastDelivery;
         if (!del) parts.push('<div>最近投递：<span class="small">—（来源：' + esc(SOURCE_RECEIPTS) + '）</span></div>');
         else {
-          const outcome = del.ok === true ? '成功' : (del.ok === false ? '失败' : '状态未知');
-          const extra = del.reason ? '（' + del.reason + '）' : (del.error ? '（' + del.error + '）' : '');
-          parts.push('<div>最近投递：' + esc(outcome + extra) + ' · ' + esc(localTime(del.at)) + '<span class="small">（来源：' + esc(del.source) + '；时间 ' + esc(localTime(del.at)) + '）</span></div>');
+          parts.push('<div>最近投递：' + esc(del.message) + ' · ' + esc(localTime(del.at)) + '<span class="small">（来源：' + esc(del.source) + '；时间 ' + esc(localTime(del.at)) + '）</span></div>');
         }
       }
       out.push('<tr><td><b>' + esc(m.nickname) + '</b> <span class="small">' + esc(m.id) + '</span></td><td>' + stHtml + '</td><td>' + sigHtml + '</td><td>' + parts.join('') + '</td></tr>');
