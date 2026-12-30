@@ -210,6 +210,23 @@ export function findQueuedEntry(deliveryId) {
   return null;
 }
 
+// 工作中的暂存队列（dsh-collab 写 held.json）：memo 的 deliveryId/attemptId 若仍在暂存里，不重试、不追加。
+export function findHeldDelivery(deliveryId, attemptId) {
+  if (!deliveryId && !attemptId) return null;
+  let raw;
+  try { raw = fs.readFileSync(path.join(COLLAB_DIR, 'held.json'), 'utf8'); } catch { return null; }
+  let j; try { j = JSON.parse(raw); } catch { return null; }
+  if (!j || typeof j !== 'object' || !Array.isArray(j.items)) return null;
+  for (const it of j.items) {
+    const inbox = it && it.inbox && typeof it.inbox === 'object' ? it.inbox : null;
+    if (!inbox) continue;
+    const did = inbox.deliveryId !== undefined ? String(inbox.deliveryId) : String(inbox.id || '');
+    if (deliveryId && did === String(deliveryId)) return it;
+    if (attemptId && String(inbox.id || '') === String(attemptId)) return it;
+  }
+  return null;
+}
+
 export function newDeliveryId(note) {
   return 'memo-' + note.seq + '-' + (note.to || 'none') + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
 }

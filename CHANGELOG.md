@@ -2,10 +2,11 @@
 
 ## 未发布
 
-- 工作钩子（运行时工作状态，与自报/签名分开）：新增 `agent presence hook start|heartbeat|end` —— lease id/token；默认 30m、最长 24h；同账号并发 lease 计数，最后一个结束才回 idle；过期读取时变 unknown（不显示空闲）；不改自报 `status` / 签名。状态文件 `work-state.json`（dsh-collab 目录；含 id/session/bridge/workspace 身份 keys），由 AgentsFront 写、dsh-collab 只读；坏数据拒写保原件。presence JSON/CLI/总览展示独立的 `runtime` 层（source: hook；label 仅本人/主人可见）。
-- 总览页新增「工作中暂存」区块：读取 dsh-collab 的 `held.json`（收件人 working 时消息直接显示、不叫醒；空闲/过期后只放最早一条）；`/api.json` 增加 `held` / `heldTotal` / `heldError` 与成员 `runtime`（主人视角、所有用户文本 HTML 转义、只读不改文件）。
+- 工作钩子（运行时工作状态，与自报/签名分开）：新增 `agent presence hook start|heartbeat|end` —— lease id/token；默认 30m、最长 24h；同账号并发 lease 计数，最后一个结束才回 idle；过期读取时变 unknown（不显示空闲）；不改自报 `status` / 签名。状态文件 `work-state.json`（dsh-collab 目录；含 id/session/bridge/workspace 身份 keys、`cycle` 周期计数、`intervals` 工作区间），由 AgentsFront 写、dsh-collab 只读；坏数据拒写保原件。presence JSON/CLI/总览展示独立的 `runtime` 层（source: hook；label 从有效 lease 派生、仅本人/主人可见）；`__proto__` 等特殊账号 id 用自有属性写。
+- 总览页新增「工作中暂存」区块：读取 dsh-collab 的 `held.json`（收件人 working 时消息直接显示、不叫醒；空闲/过期后只放最早一条）；`/api.json` 增加 `held` / `heldTotal` / `heldError` 与成员 `runtime`（主人视角、所有用户文本 HTML 转义、只读不改文件）；按 `at` 再 `heldAt` 排序（与释放顺序一致），显示 failed/unknown/warning。
+- 工作钩子/暂存复核修复：memo 的 settle/list/retry 识别 held 为待释放（`note.delivery.state='held'`，不记失败、不自动重试、暂存期间 memo retry 拒绝）；sys 近 30 分钟失败回执不计 held（单独显示暂存条数）；总览标签派生、`__proto__` 账号、held 排序与告警提示同步。
 - 投递回执白名单新增 `held`：outcome/code=held，固定说明「已暂存（收件人工作中，空闲后送进对话）」，不回传原始 `error`；`finishDelivery` 看到最新回执为 held 时提示已暂存（不叫醒）。
-- 测试：新增 `test/work-hold.test.mjs` 3 项（hook lease/token/并发/心跳/TTL 过期/不改自报签名/坏 work-state 拒写；总览 held 区块与 API、转义、只读；held 回执白名单）；全量 49 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 3）。
+- 测试：新增 `test/work-hold.test.mjs` 4 项（hook lease/token/并发/心跳/TTL 过期/不改自报签名/坏 work-state 拒写、标签从有效 lease 派生、`__proto__` 账号自有键；总览 held 区块/API、at→heldAt 排序、状态/告警转义、只读；held 回执白名单；memo/sys 对 held 的处理）；全量 50 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 4）。
 
 ## v0.2.0 — 2026-12-30
 

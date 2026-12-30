@@ -17,12 +17,13 @@ function makeEnv() {
   fs.mkdirSync(tmpBase, { recursive: true })
   const root = fs.mkdtempSync(path.join(tmpBase, 'agentsfront-work-hold-'))
   const data = path.join(root, 'data')
-  const wsA = path.join(root, 'ws-alice'), wsB = path.join(root, 'ws-bob'), wsW = path.join(root, 'ws-wechat')
-  for (const p of [data, wsA, wsB, wsW]) fs.mkdirSync(p, { recursive: true })
+  const wsA = path.join(root, 'ws-alice'), wsB = path.join(root, 'ws-bob'), wsW = path.join(root, 'ws-wechat'), wsProto = path.join(root, 'ws-proto')
+  for (const p of [data, wsA, wsB, wsW, wsProto]) fs.mkdirSync(p, { recursive: true })
   fs.writeFileSync(path.join(data, 'accounts.json'), JSON.stringify({ version: 1, accounts: [
     { id: 'owner', nickname: '主人', kind: 'owner' },
     { id: 'alice', nickname: 'Alice', workspace: wsA, transport: { kind: 'dsh' }, sessionId: 's-a' },
     { id: 'bob', nickname: 'Bob', workspace: wsB, transport: { kind: 'qwen', target: 'primary' } },
+    { id: '__proto__', nickname: '原型', workspace: wsProto, transport: { kind: 'dsh' }, sessionId: 's-proto' },
     { id: 'wechat', nickname: '微信机器人', kind: 'bridge', workspace: wsW },
   ] }, null, 2))
   const collab = path.join(data, 'collab')
@@ -144,6 +145,30 @@ test('presence hook：lease/token 并发、心跳、TTL 过期 unknown、不改�
     assert.equal(env.run(['presence', 'hook', 'end', m[1], '--ttl', '1m', '--as', 'alice']).code, 1)
     assert.equal(env.run(['presence', 'hook', 'end', m[1], '--as', 'alice']).code, 0)
 
+    // 7b) 标签从有效 lease 派生：并发 A/B，先 end B 仍显示 A 的标签
+    const la = env.prj(['hook', 'start', '--label', '甲任务', '--as', 'alice'])
+    assert.equal(la.code, 0, la.out)
+    const lb = env.prj(['hook', 'start', '--label', '乙任务', '--as', 'alice'])
+    assert.equal(lb.code, 0, lb.out)
+    const endB = env.prj(['hook', 'end', lb.json.lease.id, '--as', 'alice'])
+    assert.equal(endB.code, 0, endB.out)
+    assert.equal(endB.json.runtime.label, '甲任务', 'label must come from active lease')
+    assert.equal(env.prj(['hook', 'end', la.json.lease.id, '--as', 'alice']).code, 0)
+
+    // 7c) 特殊账号 id __proto__：自有键写入 + runtime working（不是 unknown / 空 accounts）
+    const pst = env.prj(['hook', 'start', '--label', '原型任务', '--as', '__proto__'])
+    assert.equal(pst.code, 0, pst.out)
+    assert.equal(pst.json.runtime.state, 'working')
+    const wsRaw = JSON.parse(fs.readFileSync(wsFile, 'utf8'))
+    assert.ok(Object.prototype.hasOwnProperty.call(wsRaw.accounts, '__proto__'))
+    assert.equal(wsRaw.accounts['__proto__'].state, 'working')
+    assert.ok(wsRaw.accounts['__proto__'].intervals.length === 0)
+    const ownShow = env.prj(['show', '--as', 'owner'])
+    const protoMem = ownShow.json.members.find((m) => m.id === '__proto__')
+    assert.equal(protoMem.runtime.state, 'working')
+    assert.equal(protoMem.runtime.label, '原型任务')
+    assert.equal(env.prj(['hook', 'end', pst.json.lease.id, '--as', '__proto__']).code, 0)
+
     // 8) 坏 work-state：hook 写入拒绝并保留原件；presence show 仍能读（runtime unknown）
     const bad = '{not-json'
     fs.writeFileSync(wsFile, bad)
@@ -179,7 +204,7 @@ test('总览页：工作中暂存 held.json 直接可见且文本转义；/api.j
     assert.equal(start.code, 0, start.out)
     const heldObj = { version: 1, updatedAt: T('11:00:00.000'), working: { alice: true }, items: [
       { id: 'held-1', heldAt: T('11:00:00.000'), at: T('10:59:00.000'), account: 'alice', scope: 'dm', room: 'owner-to-alice', roomName: '私聊', from: '主人', text: '<img src=x onerror=alert(1)> 新消息', hops: 0, member: { kind: 'session', sessionId: 's-a', label: 'Alice', cwd: env.wsA }, inbox: { id: 'im1', room: 'owner-to-alice', from: '主人', text: '<img src=x onerror=alert(1)> 新消息', at: T('10:59:00.000') } },
-      { id: 'held-2', heldAt: T('11:01:00.000'), at: T('11:00:30.000'), account: 'bob', scope: 'group', room: 'default', roomName: '群聊', from: 'Alice', text: '群里的第二条', hops: 0, member: { kind: 'qwen', alias: 'Bob', label: 'Bob', target: 'primary' }, inbox: null },
+      { id: 'held-2', heldAt: T('11:01:00.000'), at: T('10:58:00.000'), account: 'bob', scope: 'group', room: 'default', roomName: '群聊', from: 'Alice', text: '群里的第二条', hops: 0, member: { kind: 'qwen', alias: 'Bob', label: 'Bob', target: 'primary' }, inbox: null, status: 'failed', error: '<b>失败了</b>' },
     ] }
     const heldFile = path.join(env.collab, 'held.json')
     fs.writeFileSync(heldFile, JSON.stringify(heldObj, null, 2) + '\n')
@@ -190,12 +215,15 @@ test('总览页：工作中暂存 held.json 直接可见且文本转义；/api.j
     const api = await resp.json()
     assert.equal(api.heldTotal, 2)
     assert.equal(api.held.length, 2)
-    assert.deepEqual(api.held.map((x) => x.id), ['held-1', 'held-2'])
-    assert.equal(api.held[0].accountName, 'Alice')
-    assert.equal(api.held[1].accountName, 'Bob')
-    assert.equal(api.held[1].scope, 'group')
-    assert.equal(api.held[1].roomName, '群聊')
-    assert.equal(api.held[1].targetLabel, 'Bob')
+    // 与释放顺序一致：按 at（到达时间）再 heldAt；held-2 的 at 更早但 heldAt 更晚 → 排第一
+    assert.deepEqual(api.held.map((x) => x.id), ['held-2', 'held-1'])
+    assert.equal(api.held[0].accountName, 'Bob')
+    assert.equal(api.held[0].scope, 'group')
+    assert.equal(api.held[0].roomName, '群聊')
+    assert.equal(api.held[0].targetLabel, 'Bob')
+    assert.equal(api.held[0].status, 'failed')
+    assert.equal(api.held[0].error, '<b>失败了</b>')
+    assert.equal(api.held[1].accountName, 'Alice')
     const alice = api.presence.find((p) => p.id === 'alice')
     assert.equal(alice.runtime.state, 'working')
     assert.equal(alice.runtime.label, '<b>任务</b>')
@@ -205,6 +233,9 @@ test('总览页：工作中暂存 held.json 直接可见且文本转义；/api.j
     assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt; 新消息'))
     assert.ok(html.includes('&lt;b&gt;任务&lt;/b&gt;'), 'runtime label escaped')
     assert.ok(html.includes('群里的第二条'))
+    assert.ok(!html.includes('<b>失败了</b>'), 'held error must be escaped')
+    assert.ok(html.includes('&lt;b&gt;失败了&lt;/b&gt;'))
+    assert.ok(html.includes('释放失败'))
     // 只读：serve 不改 held.json / work-state.json
     assert.equal(fs.readFileSync(heldFile, 'utf8'), beforeHeld)
     assert.equal(fs.readFileSync(workFile, 'utf8'), beforeWork)
@@ -235,5 +266,57 @@ test('held 回执进入白名单（outcome/code=held、固定说明、不回传 
     const txt = env.pr(['show', '--as', 'owner'])
     assert.match(txt.out, /已暂存（收件人工作中，空闲后送进对话）/)
     assert.ok(!txt.out.includes('SECRET_HELD_BODY'))
+  } finally { env.cleanup() }
+})
+
+test('memo/sys 把 held 当待释放：settle 不重试、list 显示暂存、retry 拒绝、sys 不计失败', () => {
+  const env = makeEnv()
+  try {
+    const memoDir = path.join(env.data, 'memo')
+    fs.mkdirSync(memoDir, { recursive: true })
+    fs.mkdirSync(env.collab, { recursive: true })
+    const now = Date.now()
+    const deliveryId = 'memo-1-alice-test'
+    const attemptId = deliveryId + '-a1'
+    const due = new Date(now - 302000).toISOString()
+    const notes = { version: 1, nextSeq: 2, notes: [{ seq: 1, owner: 'owner', ownerName: '主人', text: '提醒测试', at: due, to: 'alice', status: 'open', deliveryId, attemptId, attemptQueuedAt: due, attempts: 1, firedAt: due, delivery: { state: 'queued', deliveryId, attemptId, room: 'owner-to-alice', queuedAt: due, attempt: 1 } }] }
+    fs.writeFileSync(path.join(memoDir, 'notes.json'), JSON.stringify(notes, null, 2) + '\n')
+    fs.writeFileSync(path.join(env.collab, 'inbox-receipts.jsonl'), JSON.stringify({ id: attemptId, deliveryId, at: new Date(now - 300000).toISOString(), room: 'owner-to-alice', ok: false, reason: 'held', held: true, error: 'SECRET_HELD_MEMO' }) + '\n')
+
+    // list：识别为工作中暂存，不显示失败
+    let r = env.run(['memo', 'list', '--all', '--as', 'owner'])
+    assert.equal(r.code, 0, r.out)
+    assert.match(r.out, /工作中|暂存/)
+    assert.doesNotMatch(r.out, /投递失败/)
+    assert.ok(!r.out.includes('SECRET_HELD_MEMO'))
+
+    // tick：到点后 +302s 也不新开 attempt（a2）/不写 inbox
+    r = env.run(['memo', 'tick', '--as', 'owner', '--json'])
+    const tick = r.json
+    assert.ok(tick && Array.isArray(tick.results), r.out)
+    const res1 = tick.results.find((x) => x.seq === 1)
+    assert.ok(res1 && res1.kind === 'held', JSON.stringify(tick).slice(0, 500))
+    assert.equal(fs.existsSync(path.join(env.collab, 'inbox.jsonl')) ? fs.readFileSync(path.join(env.collab, 'inbox.jsonl'), 'utf8').includes(deliveryId) : false, false)
+    const afterNotes = JSON.parse(fs.readFileSync(path.join(memoDir, 'notes.json'), 'utf8'))
+    const n = afterNotes.notes[0]
+    assert.equal(n.attemptId, attemptId, 'held 期间不能开出 a2')
+    assert.equal(n.attempts, 1)
+    assert.equal(n.nextAttemptAt, undefined)
+    assert.equal(n.delivery && n.delivery.state, 'held')
+    assert.ok(!fs.readFileSync(path.join(memoDir, 'notes.json'), 'utf8').includes('SECRET_HELD_MEMO'))
+
+    // retry：暂存期间拒绝重试
+    r = env.run(['memo', 'retry', '1', '--as', 'owner'])
+    assert.equal(r.code, 1, r.out)
+    assert.match(r.out, /工作中|暂存/)
+
+    // sys：held 不算失败
+    r = env.run(['sys', '--json'])
+    assert.ok(r.json && Array.isArray(r.json.checks), r.out.slice(0, 500))
+    const collab = r.json.checks.find((c) => c.id === 'collab')
+    assert.ok(collab, 'collab check present')
+    assert.equal(collab.status, 'ok', collab.detail)
+    assert.match(collab.detail, /近 30 分钟失败 0/)
+    assert.match(collab.detail, /暂存 1 条，不计失败/)
   } finally { env.cleanup() }
 })

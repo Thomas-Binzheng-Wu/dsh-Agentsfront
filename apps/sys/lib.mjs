@@ -137,13 +137,15 @@ export function runChecks(opts = {}) {
     for (const m of inbox.items) { const t = Date.parse(m.at || ''); if (Number.isFinite(t) && (oldestInbox === null || t < oldestInbox)) oldestInbox = t }
     const inboxAge = oldestInbox === null ? null : now - oldestInbox
     const rec = readJsonl(path.join(COLLAB_DIR, 'inbox-receipts.jsonl'))
-    let lastAny = null; let lastOk = null; let recentFail = 0
+    let lastAny = null; let lastOk = null; let recentFail = 0; let recentHeld = 0
     for (const r of rec.items) {
       const t = Date.parse(r.at || '')
       if (!Number.isFinite(t)) continue
-      if (!lastAny || t >= lastAny.at) lastAny = { at: t, ok: r.ok === true, reason: r.reason || null }
+      const isHeld = r.ok === false && (r.reason === 'held' || r.held === true)
+      if (!lastAny || t >= lastAny.at) lastAny = { at: t, ok: r.ok === true, reason: r.reason || null, held: isHeld }
       if (r.ok === true) { if (lastOk === null || t > lastOk) lastOk = t }
-      if (r.ok === false && now - t <= 30 * 60000) recentFail++
+      if (isHeld) { if (now - t <= 30 * 60000) recentHeld++ }
+      else if (r.ok === false && now - t <= 30 * 60000) recentFail++
     }
     let pluginErr = false; let receiptErr = false
     for (const f of ['plugin-error.log', 'inbox-receipts-errors.log']) {
@@ -161,7 +163,7 @@ export function runChecks(opts = {}) {
     if (pluginErr) { if (st !== 'fail') st = 'warn'; notes.push('plugin-error.log 近 24 小时有记录') }
     if (receiptErr) { if (st !== 'fail') st = 'warn'; notes.push('inbox-receipts-errors.log 近 24 小时有记录') }
     if (inbox.bad || outbox.bad || rec.bad) { if (st === 'ok') st = 'warn'; notes.push('有坏行（inbox ' + inbox.bad + '/outbox ' + outbox.bad + '/回执 ' + rec.bad + '）') }
-    const base = 'inbox ' + inbox.items.length + ' 条 / outbox ' + outbox.items.length + ' 条 / 最近回执 ' + (lastAny ? localTime(new Date(lastAny.at).toISOString()) + (lastAny.ok ? '（ok）' : '（fail' + (lastAny.reason ? '：' + lastAny.reason : '') + '）') : '无') + ' / 近 30 分钟失败 ' + recentFail
+    const base = 'inbox ' + inbox.items.length + ' 条 / outbox ' + outbox.items.length + ' 条 / 最近回执 ' + (lastAny ? localTime(new Date(lastAny.at).toISOString()) + (lastAny.ok ? '（ok）' : (lastAny.held ? '（暂存 held）' : '（fail' + (lastAny.reason ? '：' + lastAny.reason : '') + '）')) : '无') + ' / 近 30 分钟失败 ' + recentFail + (recentHeld ? '（另有暂存 ' + recentHeld + ' 条，不计失败）' : '')
     add('collab', 'dsh-collab', st, base + (notes.length ? ' · ' + notes.join('；') : ''))
   }
 

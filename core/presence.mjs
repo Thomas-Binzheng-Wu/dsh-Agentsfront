@@ -225,6 +225,9 @@ export function resolveSignature(rec) {
 
 // ---- 工作钩子（runtime，与自报 status 分开；lease/token/并发/TTL；文件在 dsh-collab 目录，投递层只读） ----
 function ownGet(obj, key) { return isPlainObject(obj) && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined; }
+// 写自有数据属性：account id / peer id 可能是 __proto__ 等，不能走普通赋值（会改原型或丢失自有键）。
+function setOwn(obj, key, value) { Object.defineProperty(obj, key, { value, enumerable: true, configurable: true, writable: true }); }
+function labelFromLeases(ls) { const withLabel = (Array.isArray(ls) ? ls : []).filter((l) => l && typeof l.label === 'string' && l.label); return withLabel.length ? withLabel[withLabel.length - 1].label : null; }
 function isSafeTtl(v) { return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= MAX_TTL_MS; }
 function emptyWorkState() { return { version: 1, updatedAt: iso(Date.now()), accounts: {} }; }
 
@@ -252,6 +255,15 @@ function validateWorkState(ws) {
     if (!Array.isArray(rec.keys) || rec.keys.some((k) => typeof k !== 'string')) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.keys 必须是字符串数组）：' + WORK_STATE_PATH);
     if (!Array.isArray(rec.leases)) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.leases 必须是数组）：' + WORK_STATE_PATH);
     if (rec.label !== undefined && rec.label !== null && typeof rec.label !== 'string') throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.label 必须是字符串）：' + WORK_STATE_PATH);
+    if (!Number.isSafeInteger(rec.cycle) || rec.cycle < 0) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.cycle 必须是非负安全整数）：' + WORK_STATE_PATH);
+    if (!Array.isArray(rec.intervals)) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.intervals 必须是数组）：' + WORK_STATE_PATH);
+    for (const iv of rec.intervals) {
+      if (!isPlainObject(iv)) throw new Error('工作钩子状态文件周期格式不对（accounts.' + id + '.intervals 元素必须是对象）：' + WORK_STATE_PATH);
+      if (!Number.isSafeInteger(iv.cycle) || iv.cycle < 0) throw new Error('工作钩子状态文件周期 cycle 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (typeof iv.startedAt !== 'string' || finiteOrNull(iv.startedAt) === null) throw new Error('工作钩子状态文件周期 startedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (typeof iv.endedAt !== 'string' || finiteOrNull(iv.endedAt) === null) throw new Error('工作钩子状态文件周期 endedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
+      if (finiteOrNull(iv.startedAt) > finiteOrNull(iv.endedAt)) throw new Error('工作钩子状态文件周期起止颠倒（accounts.' + id + '）：' + WORK_STATE_PATH);
+    }
     for (const l of rec.leases) {
       if (!isPlainObject(l)) throw new Error('工作钩子状态文件 lease 格式不对（accounts.' + id + '.leases 元素必须是对象）：' + WORK_STATE_PATH);
       if (typeof l.id !== 'string' || !l.id) throw new Error('工作钩子状态文件 lease 缺少 id（accounts.' + id + '）：' + WORK_STATE_PATH);
@@ -318,9 +330,9 @@ export function workRuntimeFor(accountId, nowMs = Date.now(), workState) {
   const base = { source: 'hook', active: active.length, since: typeof rec.since === 'string' ? rec.since : null, updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : null };
   if (rec.state === 'working' && active.length) {
     const maxExp = Math.max(...active.map((l) => finiteOrNull(l.expiresAt)));
-    return { state: 'working', ...base, expiresAt: iso(maxExp), label: typeof rec.label === 'string' && rec.label ? rec.label : null };
+    return { state: 'working', ...base, expiresAt: iso(maxExp), label: labelFromLeases(active) };
   }
-  if (rec.state === 'working') return { state: 'unknown', ...base, active: 0, expiresAt: null, expired: true, label: typeof rec.label === 'string' && rec.label ? rec.label : null };
+  if (rec.state === 'working') return { state: 'unknown', ...base, active: 0, expiresAt: null, expired: true };
   return { state: 'idle', ...base, active: 0, expiresAt: null };
 }
 
@@ -342,14 +354,33 @@ export function startWorkLease(account, opts = {}) {
     const prev = ownGet(ws.accounts, account.id);
     const active = leasesActive(prev, nowMs);
     const wasWorking = !!(prev && prev.state === 'working' && active.length);
-    ws.accounts[account.id] = {
+    let cycle, since, intervals;
+    if (wasWorking) {
+      cycle = prev.cycle;
+      since = prev.since;
+      intervals = Array.isArray(prev.intervals) ? prev.intervals.slice() : [];
+    } else {
+      cycle = (prev && Number.isSafeInteger(prev.cycle) ? prev.cycle : 0) + 1;
+      since = iso(nowMs);
+      intervals = prev && Array.isArray(prev.intervals) ? prev.intervals.slice() : [];
+      // 上一次 working 因租约过期而没走 end：把它的区间按最后到期时间记下来（供投递层按到达时间判断）
+      if (prev && prev.state === 'working' && Array.isArray(prev.leases)) {
+        const oldExp = Math.max(0, ...prev.leases.map((l) => finiteOrNull(l.expiresAt) || 0));
+        const oldStart = finiteOrNull(prev.since);
+        if (oldExp > 0 && oldStart !== null && oldStart <= oldExp) intervals.push({ cycle: prev.cycle, startedAt: prev.since, endedAt: iso(Math.min(oldExp, nowMs)) });
+      }
+    }
+    intervals = intervals.slice(-50);
+    setOwn(ws.accounts, account.id, {
       state: 'working',
-      since: wasWorking ? prev.since : iso(nowMs),
+      since,
       updatedAt: iso(nowMs),
       keys: workKeysForAccount(account),
-      label: label || (wasWorking && prev && typeof prev.label === 'string' ? prev.label : null),
+      label: labelFromLeases([...active, lease]),
       leases: [...active, lease],
-    };
+      cycle,
+      intervals,
+    });
   }, now);
   return { lease, runtime: workRuntimeFor(account.id, now, readWorkState()) };
 }
@@ -368,7 +399,8 @@ export function heartbeatWorkLease(accountId, leaseId, opts = {}) {
     if (!Number.isFinite(ttlMs) || !Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) throw new Error('工作钩子有效期必须是大于 0 且不超过 24 小时。');
     const next = { ...cur, ttlMs, updatedAt: iso(nowMs), expiresAt: iso(nowMs + ttlMs) };
     const activeRest = leases.filter((l, idx) => idx !== i && l && finiteOrNull(l.expiresAt) > nowMs);
-    ws.accounts[accountId] = { ...rec, state: 'working', updatedAt: iso(nowMs), keys: rec.keys || [], leases: [...activeRest, next] };
+    const nextLeases = [...activeRest, next];
+    setOwn(ws.accounts, accountId, { ...rec, state: 'working', updatedAt: iso(nowMs), keys: rec.keys || [], label: labelFromLeases(nextLeases), leases: nextLeases });
     out = next;
   }, now);
   return { lease: out, runtime: workRuntimeFor(accountId, now, readWorkState()) };
@@ -384,10 +416,15 @@ export function endWorkLease(accountId, leaseId, opts = {}) {
     if (i < 0) throw new Error('找不到这个工作钩子 lease（可能已结束或被清理）：' + leaseId);
     const rest = leases.filter((_, idx) => idx !== i).filter((l) => l && finiteOrNull(l.expiresAt) > nowMs);
     if (rest.length) {
-      ws.accounts[accountId] = { ...rec, state: 'working', updatedAt: iso(nowMs), keys: rec.keys || [], leases: rest };
+      setOwn(ws.accounts, accountId, { ...rec, state: 'working', updatedAt: iso(nowMs), keys: rec.keys || [], label: labelFromLeases(rest), leases: rest });
     } else {
       idle = true;
-      ws.accounts[accountId] = { ...rec, state: 'idle', since: iso(nowMs), updatedAt: iso(nowMs), keys: rec.keys || [], leases: [] };
+      const intervals = Array.isArray(rec.intervals) ? rec.intervals.slice() : [];
+      const startMs = finiteOrNull(rec.since);
+      if (rec.state === 'working' && Number.isSafeInteger(rec.cycle) && startMs !== null && startMs <= nowMs) {
+        intervals.push({ cycle: rec.cycle, startedAt: rec.since, endedAt: iso(nowMs) });
+      }
+      setOwn(ws.accounts, accountId, { ...rec, state: 'idle', since: iso(nowMs), updatedAt: iso(nowMs), keys: rec.keys || [], label: null, leases: [], cycle: rec.cycle, intervals: intervals.slice(-50) });
     }
   }, now);
   return { ended: leaseId, runtime: workRuntimeFor(accountId, now, readWorkState()), idle };
@@ -422,9 +459,18 @@ export function collectOverviewHeld(accounts) {
       from: typeof it.from === 'string' ? it.from : '',
       text: it.text,
       targetLabel: m ? String(m.alias || m.label || m.sessionId || '') : '',
+      status: typeof it.status === 'string' ? it.status : 'held',
+      warning: typeof it.warning === 'string' ? it.warning : '',
+      error: typeof it.error === 'string' ? it.error : '',
     });
   }
-  items.sort((a, b) => (finiteOrNull(a.heldAt) || 0) - (finiteOrNull(b.heldAt) || 0));
+  // 与投递层释放顺序一致：先按 at（消息到达时间）再按 heldAt 排序
+  items.sort((a, b) => {
+    const ta = finiteOrNull(a.at), tb = finiteOrNull(b.at);
+    const va = ta !== null ? ta : (finiteOrNull(a.heldAt) || 0), vb = tb !== null ? tb : (finiteOrNull(b.heldAt) || 0);
+    if (va !== vb) return va - vb;
+    return (finiteOrNull(a.heldAt) || 0) - (finiteOrNull(b.heldAt) || 0);
+  });
   return { items, total: items.length, error: null };
 }
 

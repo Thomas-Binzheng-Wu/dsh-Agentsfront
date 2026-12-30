@@ -13,7 +13,7 @@ import {
   MEMO_DIR, NOTES_PATH, CLOCK_PID_PATH, CLOCK_LOG_PATH, CLOCK_LOCK_DIR, START_LOCK,
   readNotes, writeNotes, withNotes, nowIso, localTime, parseAt, parseIn, humanSpan,
   accountName, pidAlive, readClockPid, clockHealth, acquireLock, releaseLock, clearLockOwnedBy,
-  readReceipts, inboxHasId, inboxHasDelivery, findQueuedEntry, newDeliveryId, MAX_ADD_MS, RETRY_WINDOW_MS,
+  readReceipts, inboxHasId, inboxHasDelivery, findQueuedEntry, findHeldDelivery, newDeliveryId, MAX_ADD_MS, RETRY_WINDOW_MS,
 } from './lib.mjs';
 import { settleDue } from './settle.mjs';
 
@@ -133,11 +133,13 @@ function stateText(note, accounts, now, receipts) {
   if (deliveryId && inboxHasDelivery(deliveryId)) return '已入队（dsh-collab 还没取走）';
   const cur = agg && note.attemptId ? agg.byAttempt.get(String(note.attemptId)) : null;
   if (cur) {
+    if (!cur.ok && (cur.held === true || cur.reason === 'held')) return '收件人工作中：消息已暂存（回到空闲后送进对话；不自动重试）';
     if (cur.unknown) return '结果未知（' + (cur.error || cur.reason || '投递状态未知') + '；可 memo retry）';
     const retryAt = note.nextAttemptAt ? Date.parse(note.nextAttemptAt) : NaN;
     const more = Number.isFinite(retryAt) && retryAt > now ? '（' + localTime(note.nextAttemptAt) + ' 再试）' : '（可 memo retry）';
     return '投递失败：' + (cur.error || cur.reason || '原因未知') + more;
   }
+  if (note.delivery && note.delivery.state === 'held') return '收件人工作中：消息已暂存（回到空闲后送进对话；不自动重试）';
   if (note.attemptId && note.attemptQueuedAt) return '结果未知（入队后还没看到这次的回执；可 memo retry）';
   if (note.delivery && (note.delivery.state === 'uncertain' || note.delivery.state === 'preparing') && !note.lastError && !note.retryRequested && note.attemptId && !note.attemptQueuedAt) return '结果不确定（' + (note.delivery.reason || '上次准备后中断、没有入队证据') + '；可 memo retry）';
   const due = Date.parse(note.at) <= now;
@@ -357,6 +359,10 @@ function cmdRetry(accounts, flags, pos) {
     const agg = note0.deliveryId ? rr.map.get(note0.deliveryId) : null;
     if ((agg && agg.ok) || (note0.delivery && note0.delivery.state === 'dispatched')) fail('#' + note0.seq + ' 已经有成功结果（回执/本地 dispatched），为了不重复不再重发。');
     if (note0.deliveryId && findQueuedEntry(note0.deliveryId)) fail('#' + note0.seq + ' 还有一条放在队列里（还没被取走），排队中不能重试。');
+    {
+      const curA = agg && note0.attemptId ? agg.byAttempt.get(String(note0.attemptId)) : null;
+      if ((curA && !curA.ok && (curA.held === true || curA.reason === 'held')) || findHeldDelivery(note0.deliveryId, note0.attemptId)) fail('#' + note0.seq + ' 收件人工作中，消息已暂存（回到空闲后才会送进对话），暂存期间不能重试。');
+    }
     if (flags.json) { console.log(JSON.stringify({ dryRun: true, seq: note0.seq, deliveryId: note0.deliveryId || null, retryRequested: true }, null, 2)); return; }
     console.log('[dry-run] 会请下一轮 tick/clock 重投 #' + note0.seq + '（新开一次 attempt，越过 30 分钟窗口/间隔；什么都没写）');
     return;
@@ -370,6 +376,10 @@ function cmdRetry(accounts, flags, pos) {
     // 2026-12-28 第三轮复核：本地已 dispatched 也作终态（不因回执文件缺失而允许重投）；排队中拒绝 retry
     if ((agg && agg.ok) || (n.delivery && n.delivery.state === 'dispatched')) return { delivered: true };
     if (n.deliveryId && findQueuedEntry(n.deliveryId)) return { queued: true };
+    {
+      const curA = n.attemptId ? agg.byAttempt.get(String(n.attemptId)) : null;
+      if ((curA && !curA.ok && (curA.held === true || curA.reason === 'held')) || findHeldDelivery(n.deliveryId, n.attemptId)) return { held: true };
+    }
     if (!n.deliveryId) n.deliveryId = newDeliveryId(n);
     n.retryRequested = true;
     writeNotes(doc);
@@ -378,6 +388,7 @@ function cmdRetry(accounts, flags, pos) {
   if (res.gone) fail('#' + note0.seq + ' 已经不在了。');
   if (res.delivered) fail('#' + note0.seq + ' 已经有成功结果（回执 ok 或本地已 dispatched），为了不重复不再重发。');
   if (res.queued) fail('#' + note0.seq + ' 还有一条放在队列里（dsh-collab 还没取走），排队中不能重试；等它被处理/回执回来再说。');
+  if (res.held) fail('#' + note0.seq + ' 收件人工作中，消息已暂存（回到空闲后才会送进对话），暂存期间不能重试。');
   if (res.receiptsError) console.error('⚠ ' + res.receiptsError);
   if (flags.json) { console.log(JSON.stringify(res.note, null, 2)); return; }
   console.log('✔ 已请求重试 #' + res.note.seq + '（下一轮 tick/clock 新开一次 attempt；旧尝试的回执不会挡住）');

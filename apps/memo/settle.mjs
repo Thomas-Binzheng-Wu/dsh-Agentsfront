@@ -207,6 +207,25 @@ export function settleDue({ dryRun = false, now = Date.now() } = {}) {
         const queuedNoResult = !!(attemptIdNow && attemptQueuedNow);  // 入过队、队列里已没有、也没这次回执
         const spaced = !(note.nextAttemptAt && Date.parse(note.nextAttemptAt) > now);
         let action = null;
+        const heldRec = (cur && !cur.ok && (cur.held === true || cur.reason === 'held')) ? cur : null;
+        if (heldRec) {
+          // 收件人工作中：消息在 dsh-collab 暂存队列里等释放；不记失败、不排重试、不开新 attempt（含手动 retry 标记也先放过）
+          const heldText = '收件人工作中，消息已暂存（回到空闲后送进对话；不自动重试）';
+          if (!dryRun) {
+            const fresh = !(note.delivery && note.delivery.state === 'held' && note.delivery.attemptId === attemptIdNow && note.lastReceiptAt === (heldRec.at || null));
+            if (fresh) {
+              note.delivery = { state: 'held', deliveryId, attemptId: attemptIdNow, room: heldRec.room || null, receiptAt: heldRec.at || null, reason: heldText };
+              note.lastError = heldText;
+              note.lastReceiptAt = heldRec.at || null;
+              delete note.nextAttemptAt;
+              changed = true;
+              results.push({ seq: note.seq, owner: note.owner, to: note.to, ok: true, kind: 'held', id: deliveryId, willRetry: false, error: heldText });
+            }
+          } else {
+            results.push({ seq: note.seq, owner: note.owner, to: note.to, ok: true, dryRun: true, kind: 'held', id: deliveryId });
+          }
+          continue;
+        }
         if (cur && cur.unknown) {
           // 状态未知：记录（不自动重投）；手动 retry 才新开 attempt
           const fresh = !(note.delivery && note.delivery.state === 'unknown' && note.delivery.attemptId === attemptIdNow && note.lastReceiptAt === (cur.at || null));

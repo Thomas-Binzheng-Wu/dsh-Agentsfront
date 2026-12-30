@@ -231,10 +231,16 @@ function renderHtml(d) {
   if (d.heldError) out.push('<div class="small">读不了暂存消息：' + esc(d.heldError) + '</div>');
   else if (!d.held || !d.held.length) out.push('<div class="small">（没有暂存消息）</div>');
   else {
-    out.push('<div class="small">共 ' + esc(d.heldTotal || d.held.length) + ' 条（按暂存时间从早到晚；最早一条会先被送进对话）</div>');
+    out.push('<div class="small">共 ' + esc(d.heldTotal || d.held.length) + ' 条（按消息到达时间从早到晚；最早一条会先被送进对话）</div>');
     for (const h of d.held) {
       const scopeTxt = h.scope === 'group' ? ('群聊' + (h.roomName ? ' · ' + h.roomName : '')) : '私聊';
-      out.push('<div class="item"><div class="head"><b>' + esc(h.from || '?') + ' → ' + esc(h.accountName) + '</b> <span class="small">（' + esc(h.account) + '）</span> · ' + esc(scopeTxt) + ' · ' + esc(localTime(h.at || h.heldAt)) + (h.targetLabel ? ' · 目标 ' + esc(h.targetLabel) : '') + '</div><div class="text">' + esc(h.text) + '</div><div class="small">暂存于 ' + esc(localTime(h.heldAt)) + ' · 空闲后按顺序送进对话</div></div>');
+      let extra = '';
+      if (h.status === 'failed') extra += ' <span class="tag red">释放失败</span>';
+      else if (h.status === 'unknown') extra += ' <span class="tag gray">释放结果未知</span>';
+      else if (h.status === 'releasing') extra += ' <span class="tag">释放中</span>';
+      if (h.warning) extra += '<div class="small">⚠ ' + esc(h.warning) + '</div>';
+      if (h.error) extra += '<div class="small">错误：' + esc(h.error) + '</div>';
+      out.push('<div class="item"><div class="head"><b>' + esc(h.from || '?') + ' → ' + esc(h.accountName) + '</b> <span class="small">（' + esc(h.account) + '）</span> · ' + esc(scopeTxt) + ' · ' + esc(localTime(h.at || h.heldAt)) + (h.targetLabel ? ' · 目标 ' + esc(h.targetLabel) : '') + extra + '</div><div class="text">' + esc(h.text) + '</div><div class="small">暂存于 ' + esc(localTime(h.heldAt)) + ' · 空闲后按顺序送进对话</div></div>');
     }
   }
   out.push('</section>');
