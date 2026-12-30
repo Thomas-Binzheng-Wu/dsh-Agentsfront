@@ -377,7 +377,7 @@ function cmdRetry(accounts, flags, pos) {
     if ((agg && agg.ok) || (n.delivery && n.delivery.state === 'dispatched')) return { delivered: true };
     if (n.deliveryId && findQueuedEntry(n.deliveryId)) return { queued: true };
     {
-      const curA = n.attemptId ? agg.byAttempt.get(String(n.attemptId)) : null;
+      const curA = (agg && n.attemptId) ? (agg.byAttempt.get(String(n.attemptId)) || null) : null;
       if ((curA && !curA.ok && (curA.held === true || curA.reason === 'held')) || findHeldDelivery(n.deliveryId, n.attemptId)) return { held: true };
     }
     if (!n.deliveryId) n.deliveryId = newDeliveryId(n);

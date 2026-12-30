@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_ROOT, AGENT_CLI } from '../../core/paths.mjs';
 import {
-  accountName, nowIso, readNotes, writeNotes, withNotes, readReceipts, findQueuedEntry,
+  accountName, nowIso, readNotes, writeNotes, withNotes, readReceipts, findQueuedEntry, findHeldDelivery,
   newDeliveryId, RETRY_MS, RETRY_WINDOW_MS,
 } from './lib.mjs';
 import {
@@ -90,7 +90,7 @@ export function planReminder(note, accounts, attempt = {}, nowMs = Date.now()) {
   const roomId = OWNER_TO_ROOM_PREFIX + target.id;
   return {
     kind: 'account', target, roomId, desc: route.kind + ' → ' + route.desc, member: route.member,
-    entry: { id: attemptId, room: roomId, from: ownerName, text: inboxText, at, ...extra },
+    entry: { id: attemptId, room: roomId, from: ownerName, text: inboxText, at, ...extra, expected: { room: roomId, account: target.id, member: route.member } },
   };
 }
 
@@ -207,16 +207,21 @@ export function settleDue({ dryRun = false, now = Date.now() } = {}) {
         const queuedNoResult = !!(attemptIdNow && attemptQueuedNow);  // 入过队、队列里已没有、也没这次回执
         const spaced = !(note.nextAttemptAt && Date.parse(note.nextAttemptAt) > now);
         let action = null;
+        const heldQueueItem = findHeldDelivery(deliveryId, attemptIdNow || note.attemptId || null);
         const heldRec = (cur && !cur.ok && (cur.held === true || cur.reason === 'held')) ? cur : null;
-        if (heldRec) {
-          // 收件人工作中：消息在 dsh-collab 暂存队列里等释放；不记失败、不排重试、不开新 attempt（含手动 retry 标记也先放过）
-          const heldText = '收件人工作中，消息已暂存（回到空闲后送进对话；不自动重试）';
+        if (heldQueueItem || heldRec) {
+          // 收件人工作中/仍在暂存队列（含释放失败保留的项）：不记失败、不排重试、不开新 attempt（手动 retry 标记也先放过）
+          const heldText = heldQueueItem
+            ? (heldQueueItem.status === 'failed' ? '消息仍在暂存队列（上次释放失败，等下一周期/人工处理；不自动重试）' : '收件人工作中，消息暂存在队列（回到空闲后送进对话；不自动重试）')
+            : '收件人工作中，消息已暂存（回到空闲后送进对话；不自动重试）';
+          const heldAt = (heldRec && heldRec.at) || (heldQueueItem && (heldQueueItem.heldAt || heldQueueItem.at)) || null;
+          const heldRoom = (heldRec && heldRec.room) || (heldQueueItem && heldQueueItem.room) || null;
           if (!dryRun) {
-            const fresh = !(note.delivery && note.delivery.state === 'held' && note.delivery.attemptId === attemptIdNow && note.lastReceiptAt === (heldRec.at || null));
+            const fresh = !(note.delivery && note.delivery.state === 'held' && note.delivery.attemptId === attemptIdNow && note.lastReceiptAt === heldAt);
             if (fresh) {
-              note.delivery = { state: 'held', deliveryId, attemptId: attemptIdNow, room: heldRec.room || null, receiptAt: heldRec.at || null, reason: heldText };
+              note.delivery = { state: 'held', deliveryId, attemptId: attemptIdNow, room: heldRoom, receiptAt: heldAt, reason: heldText };
               note.lastError = heldText;
-              note.lastReceiptAt = heldRec.at || null;
+              note.lastReceiptAt = heldAt;
               delete note.nextAttemptAt;
               changed = true;
               results.push({ seq: note.seq, owner: note.owner, to: note.to, ok: true, kind: 'held', id: deliveryId, willRetry: false, error: heldText });

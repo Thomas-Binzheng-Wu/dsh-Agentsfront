@@ -243,37 +243,51 @@ function workKeysForAccount(account) {
   return keys;
 }
 
+function validateWorkRecordStrict(rec) {
+  if (!isPlainObject(rec)) return '记录必须是对象';
+  if (rec.state !== 'working' && rec.state !== 'idle') return 'state 不合法';
+  if (typeof rec.since !== 'string' || finiteOrNull(rec.since) === null) return 'since 不合法';
+  if (typeof rec.updatedAt !== 'string' || finiteOrNull(rec.updatedAt) === null) return 'updatedAt 不合法';
+  if (!Array.isArray(rec.keys) || rec.keys.some((k) => typeof k !== 'string')) return 'keys 必须是字符串数组';
+  if (!Array.isArray(rec.leases)) return 'leases 必须是数组';
+  if (rec.label !== undefined && rec.label !== null && typeof rec.label !== 'string') return 'label 必须是字符串';
+  if (!Number.isSafeInteger(rec.cycle) || rec.cycle < 0) return 'cycle 必须是非负安全整数';
+  if (!Array.isArray(rec.intervals)) return 'intervals 必须是数组';
+  for (const iv of rec.intervals) {
+    if (!isPlainObject(iv)) return 'intervals 元素必须是对象';
+    if (!Number.isSafeInteger(iv.cycle) || iv.cycle < 0) return 'interval.cycle 不合法';
+    if (typeof iv.startedAt !== 'string' || finiteOrNull(iv.startedAt) === null) return 'interval.startedAt 不合法';
+    if (typeof iv.endedAt !== 'string' || finiteOrNull(iv.endedAt) === null) return 'interval.endedAt 不合法';
+    if (finiteOrNull(iv.startedAt) > finiteOrNull(iv.endedAt)) return 'interval 起止颠倒';
+  }
+  for (const l of rec.leases) {
+    if (!isPlainObject(l)) return 'lease 必须是对象';
+    if (typeof l.id !== 'string' || !l.id) return 'lease 缺少 id';
+    if (typeof l.startedAt !== 'string' || finiteOrNull(l.startedAt) === null) return 'lease.startedAt 不合法';
+    if (typeof l.updatedAt !== 'string' || finiteOrNull(l.updatedAt) === null) return 'lease.updatedAt 不合法';
+    if (typeof l.expiresAt !== 'string' || finiteOrNull(l.expiresAt) === null) return 'lease.expiresAt 不合法';
+    if (!isSafeTtl(l.ttlMs)) return 'lease.ttlMs 不合法';
+    if (l.label !== undefined && l.label !== null && typeof l.label !== 'string') return 'lease.label 必须是字符串';
+  }
+  if (rec.state === 'working' && rec.leases.length === 0) return 'working 却没有 lease';
+  return null;
+}
+// 已知旧格式（1274f03 写出的 version:1：记录没有 cycle/intervals，其余合法）无损迁移：cycle=1、intervals=[]。
+function inspectWorkRecord(rec) {
+  if (!isPlainObject(rec)) return { ok: false, error: '记录必须是对象' };
+  const old = rec.cycle === undefined && rec.intervals === undefined;
+  const cand = old ? { ...rec, cycle: 1, intervals: [] } : rec;
+  const err = validateWorkRecordStrict(cand);
+  if (err) return { ok: false, error: err };
+  return { ok: true, rec: cand, migrated: old };
+}
 function validateWorkState(ws) {
   if (!isPlainObject(ws)) throw new Error('工作钩子状态文件格式不对（顶层必须是对象）：' + WORK_STATE_PATH);
   if (ws.version !== 1) throw new Error('工作钩子状态文件版本不支持（只接受 version:1）：' + WORK_STATE_PATH);
   if (!isPlainObject(ws.accounts)) throw new Error('工作钩子状态文件格式不对（accounts 必须是对象）：' + WORK_STATE_PATH);
   for (const [id, rec] of Object.entries(ws.accounts)) {
-    if (!isPlainObject(rec)) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + ' 必须是对象）：' + WORK_STATE_PATH);
-    if (rec.state !== 'working' && rec.state !== 'idle') throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.state 不合法）：' + WORK_STATE_PATH);
-    if (typeof rec.since !== 'string' || finiteOrNull(rec.since) === null) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.since 不合法）：' + WORK_STATE_PATH);
-    if (typeof rec.updatedAt !== 'string' || finiteOrNull(rec.updatedAt) === null) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.updatedAt 不合法）：' + WORK_STATE_PATH);
-    if (!Array.isArray(rec.keys) || rec.keys.some((k) => typeof k !== 'string')) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.keys 必须是字符串数组）：' + WORK_STATE_PATH);
-    if (!Array.isArray(rec.leases)) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.leases 必须是数组）：' + WORK_STATE_PATH);
-    if (rec.label !== undefined && rec.label !== null && typeof rec.label !== 'string') throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.label 必须是字符串）：' + WORK_STATE_PATH);
-    if (!Number.isSafeInteger(rec.cycle) || rec.cycle < 0) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.cycle 必须是非负安全整数）：' + WORK_STATE_PATH);
-    if (!Array.isArray(rec.intervals)) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '.intervals 必须是数组）：' + WORK_STATE_PATH);
-    for (const iv of rec.intervals) {
-      if (!isPlainObject(iv)) throw new Error('工作钩子状态文件周期格式不对（accounts.' + id + '.intervals 元素必须是对象）：' + WORK_STATE_PATH);
-      if (!Number.isSafeInteger(iv.cycle) || iv.cycle < 0) throw new Error('工作钩子状态文件周期 cycle 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (typeof iv.startedAt !== 'string' || finiteOrNull(iv.startedAt) === null) throw new Error('工作钩子状态文件周期 startedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (typeof iv.endedAt !== 'string' || finiteOrNull(iv.endedAt) === null) throw new Error('工作钩子状态文件周期 endedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (finiteOrNull(iv.startedAt) > finiteOrNull(iv.endedAt)) throw new Error('工作钩子状态文件周期起止颠倒（accounts.' + id + '）：' + WORK_STATE_PATH);
-    }
-    for (const l of rec.leases) {
-      if (!isPlainObject(l)) throw new Error('工作钩子状态文件 lease 格式不对（accounts.' + id + '.leases 元素必须是对象）：' + WORK_STATE_PATH);
-      if (typeof l.id !== 'string' || !l.id) throw new Error('工作钩子状态文件 lease 缺少 id（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (typeof l.startedAt !== 'string' || finiteOrNull(l.startedAt) === null) throw new Error('工作钩子状态文件 lease.startedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (typeof l.updatedAt !== 'string' || finiteOrNull(l.updatedAt) === null) throw new Error('工作钩子状态文件 lease.updatedAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (typeof l.expiresAt !== 'string' || finiteOrNull(l.expiresAt) === null) throw new Error('工作钩子状态文件 lease.expiresAt 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (!isSafeTtl(l.ttlMs)) throw new Error('工作钩子状态文件 lease.ttlMs 不合法（accounts.' + id + '）：' + WORK_STATE_PATH);
-      if (l.label !== undefined && l.label !== null && typeof l.label !== 'string') throw new Error('工作钩子状态文件 lease.label 必须是字符串（accounts.' + id + '）：' + WORK_STATE_PATH);
-    }
-    if (rec.state === 'working' && rec.leases.length === 0) throw new Error('工作钩子状态文件记录不一致（working 却没有 lease；accounts.' + id + '）：' + WORK_STATE_PATH);
+    const ins = inspectWorkRecord(rec);
+    if (!ins.ok) throw new Error('工作钩子状态文件记录格式不对（accounts.' + id + '：' + ins.error + '）：' + WORK_STATE_PATH);
   }
 }
 
@@ -286,7 +300,14 @@ export function readWorkState() {
   }
   let j;
   try { j = JSON.parse(raw); } catch { throw new Error('工作钩子状态文件不是合法 JSON：' + WORK_STATE_PATH); }
-  validateWorkState(j);
+  // 顶层坏 = 整个文件不可用；单账号记录坏 = 只有该账号 runtime unknown，其他账号照常；已知旧记录在内存迁移。
+  if (!isPlainObject(j)) throw new Error('工作钩子状态文件格式不对（顶层必须是对象）：' + WORK_STATE_PATH);
+  if (j.version !== 1) throw new Error('工作钩子状态文件版本不支持（只接受 version:1）：' + WORK_STATE_PATH);
+  if (!isPlainObject(j.accounts)) throw new Error('工作钩子状态文件格式不对（accounts 必须是对象）：' + WORK_STATE_PATH);
+  for (const [id, rec] of Object.entries(j.accounts)) {
+    const ins = inspectWorkRecord(rec);
+    if (ins.ok && ins.migrated) setOwn(j.accounts, id, ins.rec);
+  }
   return j;
 }
 
@@ -299,15 +320,30 @@ function writeWorkStateAtomic(ws) {
   } finally { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { } }
 }
 
-function updateWorkState(mutator, nowMs = Date.now()) {
+function updateWorkState(accountId, mutator, nowMs = Date.now()) {
   fs.mkdirSync(PRESENCE_DIR, { recursive: true });
   const token = acquireLock(WORK_LOCK_DIR, 5000);
   if (!token) throw new Error('工作钩子状态文件被占用（work-hook.lock 5 秒没拿到）；稍后再试。');
   try {
     const ws = readWorkState();
+    if (accountId) {
+      const existing = ownGet(ws.accounts, accountId);
+      if (existing !== undefined) {
+        const ins = inspectWorkRecord(existing);
+        if (!ins.ok) throw new Error('账号 ' + accountId + ' 的 work-state 记录损坏（' + ins.error + '）；拒绝覆盖并保留原件。');
+      }
+    }
     mutator(ws, nowMs);
+    if (accountId) {
+      const err = validateWorkRecordStrict(ownGet(ws.accounts, accountId));
+      if (err) throw new Error('工作钩子状态记录不合法（' + err + '）：' + WORK_STATE_PATH);
+    } else {
+      for (const [id, rec] of Object.entries(ws.accounts)) {
+        const err = validateWorkRecordStrict(rec);
+        if (err) throw new Error('工作钩子状态记录不合法（accounts.' + id + '：' + err + '）：' + WORK_STATE_PATH);
+      }
+    }
     ws.updatedAt = iso(nowMs);
-    validateWorkState(ws);
     writeWorkStateAtomic(ws);
   } finally { releaseLock(WORK_LOCK_DIR, token); }
 }
@@ -324,8 +360,11 @@ export function workRuntimeFor(accountId, nowMs = Date.now(), workState) {
     try { ws = readWorkState(); }
     catch { return { state: 'unknown', source: null, active: 0, since: null, updatedAt: null, expiresAt: null }; }
   }
-  const rec = ownGet(ws && ws.accounts, accountId);
-  if (!isPlainObject(rec)) return { state: 'unknown', source: null, active: 0, since: null, updatedAt: null, expiresAt: null };
+  const rawRec = ownGet(ws && ws.accounts, accountId);
+  if (!isPlainObject(rawRec)) return { state: 'unknown', source: null, active: 0, since: null, updatedAt: null, expiresAt: null };
+  const ins = inspectWorkRecord(rawRec);
+  if (!ins.ok) return { state: 'unknown', source: null, active: 0, since: null, updatedAt: null, expiresAt: null };
+  const rec = ins.rec;
   const active = leasesActive(rec, nowMs);
   const base = { source: 'hook', active: active.length, since: typeof rec.since === 'string' ? rec.since : null, updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : null };
   if (rec.state === 'working' && active.length) {
@@ -350,7 +389,7 @@ export function startWorkLease(account, opts = {}) {
   if (!Number.isFinite(ttlMs) || !Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) throw new Error('工作钩子有效期必须是大于 0 且不超过 24 小时。');
   const label = cleanLeaseLabel(opts.label);
   const lease = { id: newLeaseId(), label, ttlMs, startedAt: iso(now), updatedAt: iso(now), expiresAt: iso(now + ttlMs) };
-  updateWorkState((ws, nowMs) => {
+  updateWorkState(account.id, (ws, nowMs) => {
     const prev = ownGet(ws.accounts, account.id);
     const active = leasesActive(prev, nowMs);
     const wasWorking = !!(prev && prev.state === 'working' && active.length);
@@ -388,7 +427,7 @@ export function startWorkLease(account, opts = {}) {
 export function heartbeatWorkLease(accountId, leaseId, opts = {}) {
   const now = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
   let out = null;
-  updateWorkState((ws, nowMs) => {
+  updateWorkState(accountId, (ws, nowMs) => {
     const rec = ownGet(ws.accounts, accountId);
     const leases = rec && Array.isArray(rec.leases) ? rec.leases : [];
     const i = leases.findIndex((l) => l && l.id === leaseId);
@@ -409,7 +448,7 @@ export function heartbeatWorkLease(accountId, leaseId, opts = {}) {
 export function endWorkLease(accountId, leaseId, opts = {}) {
   const now = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
   let idle = false;
-  updateWorkState((ws, nowMs) => {
+  updateWorkState(accountId, (ws, nowMs) => {
     const rec = ownGet(ws.accounts, accountId);
     const leases = rec && Array.isArray(rec.leases) ? rec.leases : [];
     const i = leases.findIndex((l) => l && l.id === leaseId);
@@ -421,8 +460,10 @@ export function endWorkLease(accountId, leaseId, opts = {}) {
       idle = true;
       const intervals = Array.isArray(rec.intervals) ? rec.intervals.slice() : [];
       const startMs = finiteOrNull(rec.since);
-      if (rec.state === 'working' && Number.isSafeInteger(rec.cycle) && startMs !== null && startMs <= nowMs) {
-        intervals.push({ cycle: rec.cycle, startedAt: rec.since, endedAt: iso(nowMs) });
+      const lastExp = Math.max(0, ...(Array.isArray(rec.leases) ? rec.leases : []).map((l) => finiteOrNull(l.expiresAt) || 0));
+      const endMs = lastExp > 0 ? Math.min(nowMs, lastExp) : nowMs;
+      if (rec.state === 'working' && Number.isSafeInteger(rec.cycle) && startMs !== null && startMs <= endMs) {
+        intervals.push({ cycle: rec.cycle, startedAt: rec.since, endedAt: iso(endMs) });
       }
       setOwn(ws.accounts, accountId, { ...rec, state: 'idle', since: iso(nowMs), updatedAt: iso(nowMs), keys: rec.keys || [], label: null, leases: [], cycle: rec.cycle, intervals: intervals.slice(-50) });
     }
@@ -440,11 +481,19 @@ export function collectOverviewHeld(accounts) {
   }
   let j;
   try { j = JSON.parse(raw); } catch { return { items: [], total: 0, error: '暂存消息文件不是合法 JSON：' + HELD_STORE_PATH }; }
-  if (!isPlainObject(j) || !Array.isArray(j.items)) return { items: [], total: 0, error: '暂存消息文件格式不对：' + HELD_STORE_PATH };
+  if (!isPlainObject(j)) return { items: [], total: 0, error: '暂存消息文件格式不对：' + HELD_STORE_PATH };
+  if (j.version !== 1) return { items: [], total: 0, error: '暂存消息文件版本不支持（只接受 version:1；保留原件）：' + HELD_STORE_PATH };
+  if (!Array.isArray(j.items)) return { items: [], total: 0, error: '暂存消息文件格式不对（items 必须是数组）：' + HELD_STORE_PATH };
+  if (j.working !== undefined && !isPlainObject(j.working)) return { items: [], total: 0, error: '暂存消息文件格式不对（working 必须是对象）：' + HELD_STORE_PATH };
+  // 已知旧格式（9579259：没有 cycleSeen / item.status / item.cycle）可按 v1 读取显示；cycleSeen 存在时必须是合法对象。
+  if (j.cycleSeen !== undefined) {
+    if (!isPlainObject(j.cycleSeen) || Object.values(j.cycleSeen).some((v) => !Number.isSafeInteger(v) || v < 0)) return { items: [], total: 0, error: '暂存消息文件格式不对（cycleSeen 不合法）：' + HELD_STORE_PATH };
+  }
   const byId = new Map((accounts || []).map((a) => [a.id, a]));
   const items = [];
+  let bad = 0;
   for (const it of j.items) {
-    if (!isPlainObject(it) || typeof it.id !== 'string' || typeof it.account !== 'string' || typeof it.text !== 'string') continue;
+    if (!isPlainObject(it) || typeof it.id !== 'string' || typeof it.account !== 'string' || typeof it.text !== 'string') { bad++; continue; }
     const target = byId.get(it.account);
     const m = isPlainObject(it.member) ? it.member : null;
     items.push({
@@ -471,7 +520,7 @@ export function collectOverviewHeld(accounts) {
     if (va !== vb) return va - vb;
     return (finiteOrNull(a.heldAt) || 0) - (finiteOrNull(b.heldAt) || 0);
   });
-  return { items, total: items.length, error: null };
+  return { items, total: items.length, error: bad ? ('暂存消息文件有 ' + bad + ' 条格式不对（已跳过）：' + HELD_STORE_PATH) : null };
 }
 
 // ---- 通信信号（只读 existing 数据；不输出正文） ----

@@ -643,6 +643,7 @@ async function cmdOwnerTo(accounts, flags, pos) {
     room: roomId,
     text: buildInboxText(copied, copiedFiles),
     at,
+    expected: { room: roomId, account: target.id, member: route.member },
   };
   fs.appendFileSync(dmFile, JSON.stringify(record) + '\n');
   const before = collabLineCount();
@@ -694,6 +695,7 @@ async function cmdDmTo(accounts, flags, pos) {
     from: sender.nickname,
     text: inboxText,
     at,
+    expected: { room: roomId, account: target.id, member: route.member },
   };
   if (flags.dryRun) {
     console.log('[dry-run] ' + sender.nickname + ' → ' + target.nickname + '：');

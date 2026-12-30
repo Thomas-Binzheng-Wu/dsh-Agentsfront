@@ -115,7 +115,7 @@ export function resolveDeliveryTarget(account) {
     }
     return {
       kind: 'codex',
-      member: { kind: 'codex', alias: account.nickname, label: account.nickname, target },
+      member: { kind: 'codex', alias: account.nickname, label: account.nickname, target, threadId: String(ct.threadId) },
       desc: 'Codex 线程 ' + ct.threadId + '（codex.json target ' + target + '）',
     };
   }
@@ -128,7 +128,7 @@ export function resolveDeliveryTarget(account) {
     if (!qt) return { error: 'qwen.json 里没有 target "' + target + '" 的配置，' + account.nickname + ' 收不到。' };
     return {
       kind: 'qwen',
-      member: { kind: 'qwen', alias: account.nickname, label: account.nickname, target },
+      member: { kind: 'qwen', alias: account.nickname, label: account.nickname, target, sessionId: (typeof qt.sessionId === 'string' && qt.sessionId.trim()) ? qt.sessionId.trim() : null },
       desc: 'Qwen Code 会话（qwen.json target ' + target + ' · ' + (qt.model || '默认模型') + '）',
     };
   }
@@ -141,7 +141,7 @@ export function resolveDeliveryTarget(account) {
     if (!gt) return { error: 'antigravity.json 里没有 target "' + target + '" 的配置，' + account.nickname + ' 收不到。' };
     return {
       kind: 'antigravity',
-      member: { kind: 'antigravity', alias: account.nickname, label: account.nickname, target },
+      member: { kind: 'antigravity', alias: account.nickname, label: account.nickname, target, sessionId: (typeof gt.sessionId === 'string' && gt.sessionId.trim()) ? gt.sessionId.trim() : null },
       desc: 'Antigravity CLI 会话（antigravity.json target ' + target + ' · ' + (gt.model || '默认模型') + '）',
     };
   }

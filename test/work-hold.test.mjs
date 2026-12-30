@@ -239,6 +239,22 @@ test('总览页：工作中暂存 held.json 直接可见且文本转义；/api.j
     // 只读：serve 不改 held.json / work-state.json
     assert.equal(fs.readFileSync(heldFile, 'utf8'), beforeHeld)
     assert.equal(fs.readFileSync(workFile, 'utf8'), beforeWork)
+
+    // 旧 held（9579259：无 cycleSeen/status/cycle）可读；坏格式显式告警
+    fs.writeFileSync(heldFile, JSON.stringify({ version: 1, updatedAt: T('11:02:00.000'), working: { alice: true }, items: [
+      { id: 'held-old', heldAt: T('11:02:00.000'), at: T('11:01:30.000'), account: 'alice', scope: 'dm', room: 'owner-to-alice', roomName: '私聊', from: '主人', text: '旧格式暂存', hops: 0, member: { kind: 'session', sessionId: 's-a', label: 'Alice' }, inbox: { id: 'im-old', room: 'owner-to-alice', from: '主人', text: '旧格式暂存', at: T('11:01:30.000') } },
+    ] }))
+    const oldApi = await (await fetch('http://127.0.0.1:' + srv.port + '/api.json?t=' + Date.now())).json()
+    assert.equal(oldApi.heldError, null)
+    assert.equal(oldApi.heldTotal, 1)
+    assert.equal(oldApi.held[0].status, 'held')
+    fs.writeFileSync(heldFile, JSON.stringify({ version: 2, items: [] }))
+    const badApi = await (await fetch('http://127.0.0.1:' + srv.port + '/api.json?t=' + Date.now())).json()
+    assert.equal(typeof badApi.heldError, 'string')
+    assert.ok(badApi.heldError.length > 0)
+    assert.equal(badApi.heldTotal, 0)
+    const badHtml = await (await fetch('http://127.0.0.1:' + srv.port + '/?t=' + Date.now())).text()
+    assert.ok(badHtml.includes('读不了暂存消息'), 'bad held must show explicit overview warning')
   } finally {
     try { srv.child.kill() } catch { }
     await new Promise((resolve) => {
@@ -318,5 +334,124 @@ test('memo/sys 把 held 当待释放：settle 不重试、list 显示暂存、re
     assert.equal(collab.status, 'ok', collab.detail)
     assert.match(collab.detail, /近 30 分钟失败 0/)
     assert.match(collab.detail, /暂存 1 条，不计失败/)
+  } finally { env.cleanup() }
+})
+
+test('work-state 旧格式无损迁移、按账号校验（坏记录只影响该账号）、end 区间按最后到期截断', async () => {
+  const env = makeEnv()
+  try {
+    const wsFile = path.join(env.collab, 'work-state.json')
+    const now = Date.now()
+    const oldStart = new Date(now - 60000).toISOString()
+    const oldExp = new Date(now + 600000).toISOString()
+    const oldDoc = { version: 1, updatedAt: oldStart, accounts: {
+      alice: { state: 'working', since: oldStart, updatedAt: oldStart, keys: ['id:alice', 'session:s-a'], label: '旧任务', leases: [{ id: 'hook-old-a', label: '旧任务', ttlMs: 1800000, startedAt: oldStart, updatedAt: oldStart, expiresAt: oldExp }] },
+      bob: { state: 'idle', since: oldStart, updatedAt: oldStart, keys: ['id:bob', 'bridge:qwen:primary'], label: null, leases: [] },
+    } }
+    fs.mkdirSync(env.collab, { recursive: true })
+    fs.writeFileSync(wsFile, JSON.stringify(oldDoc, null, 2) + '\n')
+    // 旧格式（1274f03：缺 cycle/intervals）读取可用
+    let show = env.prj(['show', '--as', 'owner'])
+    assert.equal(show.code, 0, show.out)
+    let alice = show.json.members.find((m) => m.id === 'alice')
+    let bob = show.json.members.find((m) => m.id === 'bob')
+    assert.equal(alice.runtime.state, 'working')
+    assert.equal(alice.runtime.label, '旧任务')
+    assert.equal(bob.runtime.state, 'idle')
+    // 空闲旧记录 start 成功，写入新 schema
+    const bs = env.prj(['hook', 'start', '--label', 'Bob 新任务', '--as', 'bob'])
+    assert.equal(bs.code, 0, bs.out)
+    let ws = JSON.parse(fs.readFileSync(wsFile, 'utf8'))
+    assert.equal(ws.accounts.bob.state, 'working')
+    assert.ok(Number.isSafeInteger(ws.accounts.bob.cycle) && ws.accounts.bob.cycle >= 2)
+    assert.ok(Array.isArray(ws.accounts.bob.intervals))
+    // 旧 working 记录的 end 成功：区间按 cycle1 记录，新字段写回
+    const ae = env.prj(['hook', 'end', 'hook-old-a', '--as', 'alice'])
+    assert.equal(ae.code, 0, ae.out)
+    assert.equal(ae.json.runtime.state, 'idle')
+    ws = JSON.parse(fs.readFileSync(wsFile, 'utf8'))
+    assert.equal(ws.accounts.alice.cycle, 1)
+    assert.equal(ws.accounts.alice.intervals.length, 1)
+    assert.equal(ws.accounts.alice.intervals[0].cycle, 1)
+    assert.equal(ws.accounts.alice.intervals[0].startedAt, oldStart)
+    // 按账号校验：删掉 Bob lease.id → Bob unknown，但 Alice 仍 working；坏账号拒绝覆盖并保原件
+    const as = env.prj(['hook', 'start', '--label', 'Alice 任务', '--as', 'alice'])
+    assert.equal(as.code, 0, as.out)
+    const bobLease = JSON.parse(fs.readFileSync(wsFile, 'utf8')).accounts.bob.leases[0]
+    ws = JSON.parse(fs.readFileSync(wsFile, 'utf8'))
+    delete ws.accounts.bob.leases[0].id
+    fs.writeFileSync(wsFile, JSON.stringify(ws, null, 2) + '\n')
+    const rawBad = fs.readFileSync(wsFile, 'utf8')
+    show = env.prj(['show', '--as', 'owner'])
+    assert.equal(show.code, 0, show.out)
+    alice = show.json.members.find((m) => m.id === 'alice')
+    bob = show.json.members.find((m) => m.id === 'bob')
+    assert.equal(alice.runtime.state, 'working')
+    assert.equal(bob.runtime.state, 'unknown')
+    const badEnd = env.run(['presence', 'hook', 'end', bobLease.id, '--as', 'bob'])
+    assert.equal(badEnd.code, 1, badEnd.out)
+    assert.equal(fs.readFileSync(wsFile, 'utf8'), rawBad, 'corrupt account record must be preserved byte-for-byte')
+    const badStart = env.run(['presence', 'hook', 'start', '--as', 'bob'])
+    assert.equal(badStart.code, 1, badStart.out)
+    assert.equal(fs.readFileSync(wsFile, 'utf8'), rawBad)
+    assert.equal(env.prj(['hook', 'end', as.json.lease.id, '--as', 'alice']).code, 0)
+    // 区间结束时间按“最后有效到期和 end 中较早者”：租约 1s，1.3s 后 end → 区间结束 = 到期时间
+    const short = env.prj(['hook', 'start', '--ttl', '1s', '--as', 'alice'])
+    assert.equal(short.code, 0, short.out)
+    const exp = short.json.lease.expiresAt
+    await sleep(1300)
+    const beforeEnd = Date.now()
+    const ended = env.prj(['hook', 'end', short.json.lease.id, '--as', 'alice'])
+    assert.equal(ended.code, 0, ended.out)
+    ws = JSON.parse(fs.readFileSync(wsFile, 'utf8'))
+    const iv = ws.accounts.alice.intervals[ws.accounts.alice.intervals.length - 1]
+    assert.equal(iv.endedAt, exp)
+    assert.ok(Date.parse(iv.endedAt) < beforeEnd, 'endedAt must be the earlier lease expiry, not end time')
+  } finally { env.cleanup() }
+})
+
+test('memo retry：有 attemptId 但无回执且不在 inbox 时不抛 TypeError；held failed 仍待释放，settleDue 不新开 attempt', () => {
+  const env = makeEnv()
+  try {
+    const memoDir = path.join(env.data, 'memo')
+    fs.mkdirSync(memoDir, { recursive: true })
+    fs.mkdirSync(env.collab, { recursive: true })
+    const now = Date.now()
+    const due = new Date(now - 302000).toISOString()
+    const deliveryId = 'memo-2-alice-test'
+    const attemptId = deliveryId + '-a1'
+    const notes = { version: 1, nextSeq: 3, notes: [
+      { seq: 2, owner: 'owner', ownerName: '主人', text: '无回执旧尝试', at: due, to: 'alice', status: 'open', deliveryId, attemptId, attemptQueuedAt: due, attempts: 1, firedAt: due, delivery: { state: 'failed', deliveryId, attemptId, room: 'owner-to-alice', receiptAt: due, reason: '旧失败' } },
+      { seq: 3, owner: 'owner', ownerName: '主人', text: '释放失败的暂存', at: due, to: 'alice', status: 'open', deliveryId: 'memo-3-alice-test', attemptId: 'memo-3-alice-test-a1', attemptQueuedAt: due, attempts: 1, firedAt: due, delivery: { state: 'queued', deliveryId: 'memo-3-alice-test', attemptId: 'memo-3-alice-test-a1', room: 'owner-to-alice', queuedAt: due } },
+    ] }
+    fs.writeFileSync(path.join(memoDir, 'notes.json'), JSON.stringify(notes, null, 2) + '\n')
+    fs.writeFileSync(path.join(env.collab, 'inbox-receipts.jsonl'), JSON.stringify({ id: 'memo-3-alice-test-a1', deliveryId: 'memo-3-alice-test', at: new Date(now - 300000).toISOString(), room: 'owner-to-alice', ok: false, reason: 'dispatch-failed', error: '模拟释放失败' }) + '\n')
+    fs.writeFileSync(path.join(env.collab, 'held.json'), JSON.stringify({ version: 1, updatedAt: due, working: { alice: false }, cycleSeen: { alice: 0 }, items: [
+      { id: 'held-memo-3', heldAt: due, at: due, account: 'alice', scope: 'dm', room: 'owner-to-alice', roomName: '私聊', from: '主人', text: '释放失败的暂存', hops: 0, member: { kind: 'session', sessionId: 's-a', alias: 'Alice', label: 'Alice' }, inbox: { id: 'memo-3-alice-test-a1', deliveryId: 'memo-3-alice-test', room: 'owner-to-alice', from: '主人', text: '释放失败的暂存', at: due }, status: 'failed', cycle: 1, error: '模拟释放失败' },
+    ] }, null, 2) + '\n')
+    // 2 号：dry-run 与实际 retry 都不抛 TypeError，真实 retry 成功打标
+    let r = env.run(['memo', 'retry', '2', '--as', 'owner', '--dry-run', '--json'])
+    assert.equal(r.code, 0, r.out)
+    assert.equal(r.json.retryRequested, true)
+    r = env.run(['memo', 'retry', '2', '--as', 'owner', '--json'])
+    assert.equal(r.code, 0, r.out)
+    assert.ok(!/TypeError/.test(r.out), r.out)
+    assert.equal(r.json.retryRequested, true)
+    // 3 号：held.json 里的 failed 项仍待释放 → tick +302s 不新开 a2
+    r = env.run(['memo', 'tick', '--as', 'owner', '--json'])
+    const tick = r.json
+    assert.ok(tick && Array.isArray(tick.results), r.out)
+    const res3 = tick.results.find((x) => x.seq === 3)
+    assert.ok(res3 && res3.kind === 'held', JSON.stringify(tick).slice(0, 600))
+    const after = JSON.parse(fs.readFileSync(path.join(memoDir, 'notes.json'), 'utf8'))
+    const n3 = after.notes.find((x) => x.seq === 3)
+    assert.equal(n3.attemptId, 'memo-3-alice-test-a1', 'held 释放失败期间不能开出 a2')
+    assert.equal(n3.attempts, 1)
+    const inboxFile = path.join(env.collab, 'inbox.jsonl')
+    assert.ok(!fs.existsSync(inboxFile) || !fs.readFileSync(inboxFile, 'utf8').includes('memo-3-alice-test-a2'))
+    // 手动 retry 同样拒绝
+    r = env.run(['memo', 'retry', '3', '--as', 'owner'])
+    assert.equal(r.code, 1, r.out)
+    assert.match(r.out, /暂存|队列|工作中/)
   } finally { env.cleanup() }
 })
