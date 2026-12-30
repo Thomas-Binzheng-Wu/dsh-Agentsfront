@@ -1,8 +1,12 @@
 # Changelog
 
+## v0.1.3 — 2026-12-30
+
+- 文档：v0.1.2 的修复说明改为泛称（不再写出本机安装目录 / 旧入口路径名）；`README.md` 快速开始的 PowerShell 代码块注释改为 ASCII，避免 Windows PowerShell 5.1 读取无 BOM 的 .ps1 时把中文注释下一行吞掉。
+
 ## v0.1.2 — 2026-12-30
 
-- 修复：`agent.mjs` 的 help / guide、`apps/sys/unread.mjs` 的自检未读提示、`apps/wechat/weixin-send.mjs` 的未绑定发送目标提示不再写死 `E:\AgentsFront` / `E:\DSWechat`——统一改用带引号的动态 `AGENT_CLI` 路径（兼容含空格的目录）；help / guide 里只有本机才有的旧入口提示已移除。
+- 修复：`agent.mjs` 的 help / guide、`apps/sys/unread.mjs` 的自检未读提示、`apps/wechat/weixin-send.mjs` 的未绑定发送目标提示不再写死本机安装目录 / 旧入口路径——统一改用带引号的动态 `AGENT_CLI` 路径（兼容含空格的目录）；help / guide 里只有本机才有的旧入口提示已移除。
 - 模板：新增 [examples/accounts.example.json](examples/accounts.example.json)（账号表模板）；README 的快速开始、Bridge 按需配置、目录结构与 `WECHAT.md` 改为引用模板，说明复制到哪里、哪些字段要填、哪些桥按需选配，以及已有配置不要覆盖。
 
 ## v0.1.1 — 2026-12-30

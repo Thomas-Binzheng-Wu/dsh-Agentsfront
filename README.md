@@ -59,7 +59,7 @@ node agent.mjs guide
 
 ```powershell
 New-Item -ItemType Directory -Force data | Out-Null
-# 仅在 data\accounts.json 不存在时复制：
+# copy only when data\accounts.json is missing (never overwrite existing accounts):
 if (-not (Test-Path data\accounts.json)) { Copy-Item examples\accounts.example.json data\accounts.json }
 ```
 
