@@ -7,6 +7,7 @@ import { WECHAT_DATA } from './paths.mjs';
 import { collectUnread } from './unread.mjs';
 import { readNotes, clockHealth } from '../apps/memo/lib.mjs';
 import { collectOverviewPresence, STATUS_LABELS, SOURCE_GROUP, SOURCE_DM, SOURCE_RECEIPTS } from './presence.mjs';
+import { dmPairOf, dmTextRecordFor, dmThreadKey } from './dm-records.mjs';
 
 const DM_DIR = path.join(WECHAT_DATA, 'dm');
 const PAIRS_DIR = path.join(DM_DIR, 'pairs');
@@ -56,18 +57,21 @@ export async function collectOverview(accounts) {
       const r = readJsonl(path.join(DM_DIR, f)); if (r.error) out.errors.push(r.error);
       const thread = nameOf(id) + ' ↔ 主人';
       for (const m of r.items) {
-        if (typeof m.text !== 'string') continue;
+        if (!dmTextRecordFor(m, id, 'owner')) continue;
         items.push({ at: m.at || '', thread, threadKey: id, seq: m.seq, fromName: m.from === 'owner' ? '主人' : (m.fromName || nameOf(m.from)), toName: m.to === 'owner' ? '主人' : (m.toName || nameOf(m.to)), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
       }
     }
     let pfiles = [];
     try { pfiles = fs.readdirSync(PAIRS_DIR).filter((f) => f.endsWith('.jsonl')); } catch { }
     for (const f of pfiles) {
-      const key = f.slice(0, -6); const parts = key.split('--'); const thread = parts.map((p) => nameOf(p)).join(' ↔ ');
       const r = readJsonl(path.join(PAIRS_DIR, f)); if (r.error) out.errors.push(r.error);
       for (const m of r.items) {
-        if (typeof m.text !== 'string') continue;
-        items.push({ at: m.at || '', thread, threadKey: key, seq: m.seq, fromName: m.fromName || nameOf(m.from), toName: m.toName || nameOf(m.to), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
+        const p = dmPairOf(m);
+        if (!p || typeof m.text !== 'string') continue;
+        if (!byId.has(p.from) || !byId.has(p.to)) continue;
+        const parts = [p.from, p.to].sort();
+        const thread = parts.map((x) => nameOf(x)).join(' ↔ ');
+        items.push({ at: m.at || '', thread, threadKey: dmThreadKey(p.from, p.to), seq: m.seq, fromName: m.fromName || nameOf(m.from), toName: m.toName || nameOf(m.to), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
       }
     }
     items.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));

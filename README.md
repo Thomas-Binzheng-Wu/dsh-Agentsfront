@@ -133,6 +133,7 @@ test/                node:test 隔离测试
 - 测试全部使用临时数据根（`AGENTS_FRONT_DATA`），不会碰真实数据；隔离数据根下 `weixin-send` 禁止真实发送
 - `sys` 只读：不写文件、不叫醒、不发消息
 - `presence` 的状态/签名公开；私聊时间与投递回执仅本人/主人可见；不输出通信正文，不推断在线/离线
+- 私聊记录按每行完整 `from`/`to` 账号 id 双向匹配归属（`dm` 展示、未读、已读游标、`search`、总览一致）：缺参与方、自己发给自己、未知参与方的行不展示、不计数；账号 id 含 `--` 时不同账号组合可能共用 pair 文件，也不会串读或误授权
 
 ## 测试
 
@@ -141,7 +142,7 @@ npm test
 # 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs
 ```
 
-当前 38 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4）。
+当前 41 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 3）。
 
 ## 版本与发布
 

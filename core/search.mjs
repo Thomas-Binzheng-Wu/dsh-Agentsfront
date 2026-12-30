@@ -6,6 +6,7 @@ import path from 'node:path';
 import { WECHAT_DATA } from './paths.mjs';
 import { findAccount } from './accounts.mjs';
 import { readNotes } from '../apps/memo/lib.mjs';
+import { dmPairOf, dmTextRecordFor, dmThreadKey } from './dm-records.mjs';
 
 const DM_DIR = path.join(WECHAT_DATA, 'dm');
 const PAIRS_DIR = path.join(DM_DIR, 'pairs');
@@ -107,23 +108,26 @@ export function searchAll(accounts, caller, opts = {}) {
       if (error) warnings.push(error);
       const thread = nameOf(id) + ' ↔ 主人';
       for (const m of items) {
-        if (typeof m.text !== 'string' || !matches(m.text, toks) || !inTime(m.at)) continue;
+        if (!dmTextRecordFor(m, id, 'owner') || !matches(m.text, toks) || !inTime(m.at)) continue;
         results.push({ source: 'dm', kind: 'dm', thread, threadKey: id, seq: m.seq, at: m.at || '', from: m.from || null, to: m.to || null, fromName: m.from === 'owner' ? '主人' : nameOf(m.from, m.fromName), toName: m.to === 'owner' ? '主人' : nameOf(m.to, m.toName), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
       }
     }
     let pairFiles = [];
     try { pairFiles = fs.readdirSync(PAIRS_DIR).filter((f) => f.endsWith('.jsonl')); } catch { }
     for (const f of pairFiles) {
-      const key = f.slice(0, -6);
-      const parts = key.split('--');
-      if (!owner && !parts.includes(callerId)) continue;
-      if (withId && !parts.includes(withId)) continue;
       const { items, error } = readJsonlFile(path.join(PAIRS_DIR, f));
       if (error) warnings.push(error);
-      const thread = parts.map((p) => nameOf(p)).join(' ↔ ');
       for (const m of items) {
-        if (typeof m.text !== 'string' || !matches(m.text, toks) || !inTime(m.at)) continue;
-        results.push({ source: 'dm', kind: 'dm', thread, threadKey: key, seq: m.seq, at: m.at || '', from: m.from || null, to: m.to || null, fromName: m.fromName || nameOf(m.from), toName: m.toName || nameOf(m.to), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
+        const p = dmPairOf(m);
+        if (!p || typeof m.text !== 'string') continue;
+        // 参与方必须都是已知账号；普通账号只能看自己参与的行；--with 只匹配真实参与方（不再按文件名拆）
+        if (!byId.has(p.from) || !byId.has(p.to)) continue;
+        if (!owner && p.from !== callerId && p.to !== callerId) continue;
+        if (withId && p.from !== withId && p.to !== withId) continue;
+        if (!matches(m.text, toks) || !inTime(m.at)) continue;
+        const parts = [p.from, p.to].sort();
+        const thread = parts.map((x) => nameOf(x)).join(' ↔ ');
+        results.push({ source: 'dm', kind: 'dm', thread, threadKey: dmThreadKey(p.from, p.to), seq: m.seq, at: m.at || '', from: p.from, to: p.to, fromName: m.fromName || nameOf(p.from), toName: m.toName || nameOf(p.to), text: m.text, images: Array.isArray(m.images) ? m.images.length : 0 });
       }
     }
   }

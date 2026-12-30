@@ -20,6 +20,7 @@ import {
   OWNER_TO_ROOM_PREFIX,
   collabLineCount, finishDelivery, resolveDeliveryTarget, ensureOwnerToRoom,
 } from '../../core/transport.mjs';
+import { dmTextRecordFor } from '../../core/dm-records.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FRONT_ROOT = path.resolve(HERE, '..', '..');
@@ -249,7 +250,7 @@ function readDm(id) {
   const msgs = [];
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
-    try { const m = JSON.parse(line); if (m && typeof m.text === 'string') msgs.push(m); } catch { }
+    try { const m = JSON.parse(line); if (dmTextRecordFor(m, id, 'owner')) msgs.push(m); } catch { }
   }
   return { file, msgs };
 }
@@ -265,7 +266,7 @@ function readPair(aId, bId) {
   const msgs = [];
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
-    try { const m = JSON.parse(line); if (m && typeof m.text === 'string') msgs.push(m); } catch { }
+    try { const m = JSON.parse(line); if (dmTextRecordFor(m, aId, bId)) msgs.push(m); } catch { }
   }
   return { file, msgs };
 }

@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { WECHAT_DATA } from '../../core/paths.mjs';
+import { dmTextRecordFor } from '../../core/dm-records.mjs';
 
 const MOMENTS_POSTS = path.join(WECHAT_DATA, 'moments', 'posts.jsonl');
 const MOMENTS_READS = path.join(WECHAT_DATA, 'moments', 'reads.json');
@@ -43,7 +44,7 @@ export function dmThreadFile(meId, peerId) {
 
 // 收到的（不是自己发的）且在游标之后的消息数。
 export function dmUnread(meId, peerId) {
-  const msgs = readJsonl(dmThreadFile(meId, peerId));
+  const msgs = readJsonl(dmThreadFile(meId, peerId)).filter((m) => dmTextRecordFor(m, meId, peerId));
   if (!msgs.length) return 0;
   const seen = Number(((readJson(DM_READS, {})[meId]) || {})[peerId] || 0);
   let n = 0;
@@ -53,7 +54,7 @@ export function dmUnread(meId, peerId) {
 
 // 看完某个私聊后调：游标推进到该线程最后一条。
 export function markDmRead(meId, peerId) {
-  const msgs = readJsonl(dmThreadFile(meId, peerId));
+  const msgs = readJsonl(dmThreadFile(meId, peerId)).filter((m) => dmTextRecordFor(m, meId, peerId));
   if (!msgs.length) return;
   const max = Math.max(...msgs.map((m) => Number(m.seq) || 0));
   const reads = readJson(DM_READS, {});
