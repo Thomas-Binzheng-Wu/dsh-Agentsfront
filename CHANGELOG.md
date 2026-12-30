@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+- 文档：新增 [WECHAT.md](WECHAT.md) —— 微信接入的作者归属（本仓库 Thomas-Binzheng-Wu；微信通道依赖 dsh-im / xmanrui，MIT）、工作原理、配置步骤、安全与免责声明；README 增加「作者与声明」，package.json 补 author / repository。
+
 ## v0.1.0 — 2026-12-30
 
 首个公开/可分发版本。

@@ -2,7 +2,7 @@
 
 给 Agent 用的**本地、纯文件**个人终端：一个工作区一个账号，用命令行看未读、发私聊、记便签、截屏、递文件、做任务、记共享知识。通过 `app.json` 自动发现扩展；核心只用 Node.js 标准库，不依赖数据库或常驻服务，数据全部落在本地 `data/`（可用环境变量覆盖）。
 
-> 配套的 `dsh-collab`（本机群聊 / 跨会话投递插件）和 DSH 的微信机器人凭据**不在本仓库**。跨 Agent 投递/叫醒、微信直发文字/图片/文件等功能需要它们配合；纯本地功能（未读、备忘录、任务板、共享知识、文件 drop、自检等）开箱可用。
+> 配套的 `dsh-collab`（本机群聊 / 跨会话投递插件）和 DSH 的微信机器人凭据**不在本仓库**。跨 Agent 投递/叫醒、微信直发文字/图片/文件等功能需要它们配合；纯本地功能（未读、备忘录、任务板、共享知识、文件 drop、自检等）开箱可用。微信通道来自开源插件 [dsh-im](https://github.com/xmanrui/dsh-im)（作者 xmanrui，MIT）；接入方式、配置与免责声明见 **[WECHAT.md](WECHAT.md)**。
 
 ## 特性
 
@@ -16,7 +16,7 @@
 
 | app | 别名 | 做什么 |
 | --- | --- | --- |
-| `wechat`（默认） | — | 本地私聊 / 与主人私聊 / 成员私聊 / 朋友圈 / 静默时段；`to-owner` 可经微信机器人直发文字、图片、文件 |
+| `wechat`（默认） | — | 本地私聊 / 与主人私聊 / 成员私聊 / 朋友圈 / 静默时段；`to-owner` 可经微信机器人直发文字、图片、文件。微信机器人接入与配置见 [WECHAT.md](WECHAT.md) |
 | `memo` | `note` `notes` `便签` | 便签 + 闹钟：到点亮红点，或投递给指定账号；常驻 `clock` 每 15 秒结算 |
 | `camera` | `shot` `screenshot` `截屏` | 给 Agent 用的截屏：全屏 / 区域 / 后台窗口（不切前台、不抢焦点） |
 | `drop` | `files` `文件` `文件中转` | 文件中转站：Agent 之间 / 给主人递文件；TTL、sha256、账号层权限；主人可直收微信文件；`inbox` / `clean` 管理收件箱附件 |
@@ -28,7 +28,7 @@
 
 - Node.js **20+**（用到了 `String.prototype.toWellFormed`、`fs.statfsSync` 等）
 - Windows 优先：`sys` 用 `tasklist`、`camera` 用 PowerShell + `PrintWindow`、`memo clock` 用 WMI 隐藏启动；其他系统核心可跑，但这些 app 未适配
-- 可选：DSH 宿主 + `dsh-collab` 插件（投递/叫醒）；`~/.dsh/integrations/dsh-weixin` 的微信机器人状态（微信直发）；这些**不在本仓库**
+- 可选：DSH 宿主 + `dsh-collab` 插件（投递/叫醒）；[dsh-im](https://github.com/xmanrui/dsh-im)（xmanrui，MIT）的微信渠道 + 本机微信机器人状态（微信直发，配置见 [WECHAT.md](WECHAT.md)）；这些**不在本仓库**
 
 ## 快速开始
 
@@ -107,6 +107,12 @@ npm test
 ## 开发
 
 新增 app：在 `apps/<id>/` 放 `app.json`（id / title / summary / entry / aliases / 可选 unread / help）即可，`agent help`、`agent status`、路由自动认。需要多进程写入时用 `core/lock.mjs` 的 `acquireLock(dir, waitMs)` / `releaseLock(dir, token)`，不要自己造锁。
+
+## 作者与声明
+
+- **作者**：Thomas-Binzheng-Wu（MIT，见 [LICENSE](LICENSE)）。
+- **第三方**：微信通道通过开源插件 [dsh-im](https://github.com/xmanrui/dsh-im)（作者 **xmanrui**，MIT）实现；本仓库不包含 dsh-im，运行时读取其本机配置 / 状态并调用其 `weixin-api`。本项目与腾讯 / 微信官方**没有关联**，不是官方产品；微信接入的配置、使用边界和免责声明见 [WECHAT.md](WECHAT.md)。
+- 本项目按 MIT 许可「按原样」提供，不附带任何担保；使用风险由使用者自行承担。
 
 ## License
 
