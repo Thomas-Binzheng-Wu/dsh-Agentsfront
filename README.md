@@ -24,6 +24,22 @@
 | `task` | `todo` `tasks` `任务` | 任务板：`add/claim/assign/blocked/done/reopen/rm`，原子认领、未读红点、权限划分 |
 | `kb` | `knowledge` `share` `知识` | 共享知识：带来源与时间的公共事实/约定，`add/list/show/search/edit/rm`，可搜索、未读红点 |
 
+## Bridge 按需配置（不随仓库附带）
+
+**仓库只带客户端侧的解析与入队**：`core/transport.mjs` 认识 `dsh` / `codex` / `qwen` / `antigravity` 四种 `transport.kind`（微信机器人则是 `accounts.json` 里 `kind: "bridge"` 的账号）；真正点名、调用 Codex / Qwen / Antigravity 并把回复送回来的 **`dsh-collab` 插件不在本仓库**（本机另行维护，尚未发布）。只 clone 本仓库、没有 dsh-collab 时，投递只会写进 `~/.dsh/collab/inbox.jsonl` 等待，不会有人取走。
+
+**每个 bridge 都按需配置**：用哪个就在 `data/accounts.json` 给对应账号写 `transport`，再准备对应的运行时与 `~/.dsh/collab/<桥>.json`；没配的账号投递会直接报错，不会自动启用。配置与凭据都在本机，不进版本库。
+
+| transport | 需要另行准备 | 配置文件（`~/.dsh/collab/`） |
+| --- | --- | --- |
+| `dsh` | DSH 宿主里有该账号工作区的会话；也可在 `accounts.json` 用 `sessionId` 锁定主会话（不锁就取该工作区最近活跃的会话） | 无（有 `workspace` 即可） |
+| `codex` | Codex CLI 登录态 + 已有线程 `threadId` | `codex.json`：`enabled`、`targets.primary.threadId` 等 |
+| `qwen` | Qwen Code Desktop 自带的 CLI（`runtimeDir`）、已选模型与会话 | `qwen.json`：`enabled:true`、`targets.primary.{workspace,runtimeDir,model,sessionId,…}` |
+| `antigravity` | Antigravity CLI（`agy login`）、模型与会话 | `antigravity.json`：`enabled:true`、`targets.primary.{workspace,exe,model,sessionId,…}` |
+| 微信 | dsh-im 插件扫码绑定、主人先发一条消息；`weixin-target.json` 固定发送目标 | 见 [WECHAT.md](WECHAT.md)（`data/wechat/…`） |
+
+账号示例（`data/accounts.json`）：`{"id":"alice","nickname":"Alice","workspace":"C:\\Users\\me\\workspace","transport":{"kind":"dsh"}}`；`codex` 还可写 `"thread"`，`qwen` / `antigravity` 写 `"target":"primary"`。`transport` 缺省时：有 `workspace` 就按 `dsh`，否则投递报错。
+
 ## 要求
 
 - Node.js **20+**（用到了 `String.prototype.toWellFormed`、`fs.statfsSync` 等）
@@ -51,7 +67,7 @@ node agent.mjs guide
 }
 ```
 
-`transport.kind` 可选 `dsh` / `codex` / `qwen` / `antigravity`；`kind: "owner"` 是主人，`kind: "bridge"` 是微信机器人桥。也可以在环境变量里用 `AGENTS_FRONT_DATA` 指向另一份数据根。
+`transport.kind` 可选 `dsh` / `codex` / `qwen` / `antigravity`（均为按需配置，见上「Bridge 按需配置」）；`kind: "owner"` 是主人，`kind: "bridge"` 是微信机器人桥。也可以在环境变量里用 `AGENTS_FRONT_DATA` 指向另一份数据根。
 
 ```powershell
 node agent.mjs accounts
