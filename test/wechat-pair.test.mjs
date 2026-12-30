@@ -17,7 +17,7 @@ function makeEnv() {
   const root = fs.mkdtempSync(path.join(tmpBase, 'agentsfront-wechat-pair-'))
   const data = path.join(root, 'data')
   const ws = {}
-  for (const n of ['alice', 'alice-dev', 'dev-bob', 'bob', 'carol']) { ws[n] = path.join(root, 'ws-' + n); fs.mkdirSync(ws[n], { recursive: true }) }
+  for (const n of ['alice', 'alice-dev', 'dev-bob', 'bob', 'carol', 'constructor-ws', 'proto-ws']) { ws[n] = path.join(root, 'ws-' + n); fs.mkdirSync(ws[n], { recursive: true }) }
   fs.mkdirSync(data, { recursive: true })
   fs.writeFileSync(path.join(data, 'accounts.json'), JSON.stringify({ version: 1, accounts: [
     { id: 'owner', nickname: '主人', kind: 'owner' },
@@ -26,6 +26,8 @@ function makeEnv() {
     { id: 'dev--bob', nickname: 'DevBob', workspace: ws['dev-bob'], transport: { kind: 'qwen', target: 'primary' } },
     { id: 'bob', nickname: 'B同学', workspace: ws.bob, transport: { kind: 'qwen', target: 'primary' } },
     { id: 'carol', nickname: 'C同学', workspace: ws.carol, transport: { kind: 'qwen', target: 'primary' } },
+    { id: 'constructor', nickname: '构造', workspace: ws['constructor-ws'], transport: { kind: 'qwen', target: 'primary' } },
+    { id: '__proto__', nickname: '原型', workspace: ws['proto-ws'], transport: { kind: 'qwen', target: 'primary' } },
   ] }, null, 2))
   const dm = path.join(data, 'wechat', 'dm')
   const pairs = path.join(dm, 'pairs')
@@ -294,6 +296,7 @@ const dmTo = (env, from, to, text) => {
   assert.equal(r.code, 0, r.out)
   return r
 }
+const pairLinesOf = (env, a, b) => fs.readFileSync(path.join(env.pairs, [String(a), String(b)].sort().join('--') + '.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
 
 test('游标升级兼容：旧高游标打开后降回本对最大；双向新消息按新 seq 计未读', () => {
   const env = makeEnv()
@@ -347,5 +350,98 @@ test('游标升级兼容：不先打开线程，旧高游标下双向新消息�
     const reads = readReads(env)
     assert.equal(reads.alice['dev--bob'], 9)
     assert.equal(reads['dev--bob'].alice, 5)
+  } finally { env.cleanup() }
+})
+
+test('私聊序号：特殊账号 ID（constructor / __proto__）无历史游标发首条消息也不写 null', () => {
+  const env = makeEnv()
+  try {
+    assert.equal(fs.existsSync(dmReadsPath(env)), false)
+    // 旧实现 dmReadCursor('alice','constructor') 读到 Object 构造器 → NaN → JSON 写成 null
+    dmTo(env, 'alice', 'constructor', 'FIRST_TO_CONSTRUCTOR')
+    let lines = pairLinesOf(env, 'alice', 'constructor')
+    let rec = lines.find((x) => x.text === 'FIRST_TO_CONSTRUCTOR')
+    assert.ok(rec)
+    assert.equal(rec.seq, 1)
+    assert.equal(typeof rec.seq, 'number')
+    assert.ok(Number.isSafeInteger(rec.seq))
+    let st = statusOf(env, 'constructor')
+    assert.match(st, /A老大 ×1/)
+
+    dmTo(env, 'alice', '__proto__', 'FIRST_TO_PROTO')
+    lines = pairLinesOf(env, 'alice', '__proto__')
+    rec = lines.find((x) => x.text === 'FIRST_TO_PROTO')
+    assert.ok(rec)
+    assert.equal(rec.seq, 1)
+    assert.equal(typeof rec.seq, 'number')
+    st = statusOf(env, '__proto__')
+    assert.match(st, /A老大 ×1/)
+
+    // constructor 打开并回复：游标写成自有属性，seq 递增，alice 看到未读
+    let r = env.run(['dm', 'alice', '--as', 'constructor'])
+    assert.equal(r.code, 0, r.out)
+    assert.match(r.out, /FIRST_TO_CONSTRUCTOR/)
+    let reads = readReads(env)
+    assert.ok(Object.prototype.hasOwnProperty.call(reads, 'constructor'))
+    assert.equal(reads.constructor.alice, 1)
+    dmTo(env, 'constructor', 'alice', 'REPLY_FROM_CONSTRUCTOR')
+    lines = pairLinesOf(env, 'alice', 'constructor')
+    assert.equal(lines.find((x) => x.text === 'REPLY_FROM_CONSTRUCTOR').seq, 2)
+    st = statusOf(env, 'alice')
+    assert.match(st, /构造 ×1/)
+    assert.doesNotMatch(st, /构造 ×[2-9]/)
+
+    // __proto__ 打开：游标作为自有键写入 JSON（不是改原型），读后未读清零
+    r = env.run(['dm', 'alice', '--as', '__proto__'])
+    assert.equal(r.code, 0, r.out)
+    reads = JSON.parse(fs.readFileSync(dmReadsPath(env), 'utf8'))
+    assert.ok(Object.prototype.hasOwnProperty.call(reads, '__proto__'))
+    assert.equal(reads['__proto__'].alice, 1)
+    st = statusOf(env, '__proto__')
+    assert.doesNotMatch(st, /A老大 ×/)
+  } finally { env.cleanup() }
+})
+
+test('游标/历史 seq 校验：坏值安全回退，seq 仍为安全整数；溢出明确报错不写记录；markDmRead 忽略坏 seq', () => {
+  const env = makeEnv()
+  try {
+    // 非数字字符串 / 非安全整数游标：按 0 回退，不再产生 NaN/null
+    writeReads(env, { alice: { bob: 'abc' }, bob: { alice: 1e30 } })
+    dmTo(env, 'alice', 'bob', 'BAD_CURSOR_NEW')
+    let lines = pairLinesOf(env, 'alice', 'bob')
+    let rec = lines.find((x) => x.text === 'BAD_CURSOR_NEW')
+    assert.ok(rec)
+    assert.equal(rec.seq, 2)
+    assert.equal(typeof rec.seq, 'number')
+    assert.ok(Number.isSafeInteger(rec.seq))
+    // bob 的坏游标 1e30 按 0：本对 alice→bob 的 seq1（旧）和 seq2（新）都算未读
+    let st = statusOf(env, 'bob')
+    assert.match(st, /A老大 ×2/)
+    assert.doesNotMatch(st, /A老大 ×[3-9]/)
+
+    // 历史里混入坏 seq：markDmRead 只取合法最大 2；后续新消息继续正常编号 3
+    fs.appendFileSync(path.join(env.pairs, 'alice--bob.jsonl'), JSON.stringify({ seq: 'x', from: 'alice', to: 'bob', text: 'BAD_SEQ_HISTORY', at: T('10:50:00.000') }) + '\n')
+    let r = env.run(['dm', 'alice', '--as', 'bob'])
+    assert.equal(r.code, 0, r.out)
+    let reads = readReads(env)
+    assert.equal(reads.bob.alice, 2)
+    assert.equal(typeof reads.bob.alice, 'number')
+    dmTo(env, 'alice', 'bob', 'AFTER_BAD_SEQ')
+    lines = pairLinesOf(env, 'alice', 'bob')
+    rec = lines.find((x) => x.text === 'AFTER_BAD_SEQ')
+    assert.ok(rec)
+    assert.equal(rec.seq, 3)
+
+    // 溢出：游标是合法安全整数 MAX_SAFE_INTEGER，但 +1 不可用 → 明确报错且不写任何记录/收件箱
+    writeReads(env, { bob: { alice: Number.MAX_SAFE_INTEGER } })
+    const file = path.join(env.pairs, 'alice--bob.jsonl')
+    const before = fs.readFileSync(file, 'utf8')
+    const inboxFile = path.join(env.data, 'collab', 'inbox.jsonl')
+    const inboxBefore = fs.existsSync(inboxFile) ? fs.readFileSync(inboxFile, 'utf8') : ''
+    const ro = env.run(['dm-to', 'bob', 'OVERFLOW_SHOULD_NOT_WRITE', '--as', 'alice'])
+    assert.equal(ro.code, 1, ro.out)
+    assert.match(ro.out, /序号|超出|上限/)
+    assert.equal(fs.readFileSync(file, 'utf8'), before)
+    assert.equal(fs.existsSync(inboxFile) ? fs.readFileSync(inboxFile, 'utf8') : '', inboxBefore)
   } finally { env.cleanup() }
 })

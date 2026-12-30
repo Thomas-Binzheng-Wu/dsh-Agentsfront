@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dmUnreadList, markDmRead, dmReadCursor } from './unread.mjs';
+import { dmUnreadList, markDmRead, dmReadCursor, isSafeDmSeq } from './unread.mjs';
 import { sendWeixinImages, pinWeixinTarget, weixinTargetPinPath } from './weixin-send.mjs';
 import { readQuietConfig, writeQuietConfig, inQuietWindow, queueQuietMessage, parseHM, fmtHM, readQuietQueue, quietConfigPath, quietQueuePath, flushQuietQueue, quietFlushState, ackQuietPending, clearQuietQuotaState } from './quiet.mjs';
 import {
@@ -274,8 +274,18 @@ function readPair(aId, bId) {
 // 新消息的 seq 要同时高过：本对历史最大 seq，以及双方各自的已读游标（旧版游标可能被同名文件里的其他 pair 顶高；
 // 这样升级后没先打开线程，新来的消息也会高于旧游标、能正常算未读）。
 function nextDmSeq(aId, bId, msgs) {
-  const ownMax = msgs.reduce((m, x) => Math.max(m, Number(x.seq) || 0), 0);
-  return Math.max(ownMax, dmReadCursor(aId, bId), dmReadCursor(bId, aId)) + 1;
+  // 历史 seq 只认非负安全整数（坏值忽略/按 0 回退）；游标同理经 dmReadCursor 校验。
+  let ownMax = 0;
+  for (const x of (Array.isArray(msgs) ? msgs : [])) {
+    const v = x && x.seq;
+    if (isSafeDmSeq(v) && v > ownMax) ownMax = v;
+  }
+  const base = Math.max(ownMax, dmReadCursor(aId, bId), dmReadCursor(bId, aId));
+  // +1 后必须仍是安全整数，才允许写入（避免 JSON 里出现 null/丢精度）；坏值明确提示，不写记录。
+  if (!Number.isSafeInteger(base) || base >= Number.MAX_SAFE_INTEGER) {
+    fail('私聊序号超出安全范围（本对历史最大 seq 或已读游标接近上限），消息没有写入。请人工检查 dm-reads.json / 对应私聊记录。');
+  }
+  return base + 1;
 }
 
 function showThread(account, limit) {

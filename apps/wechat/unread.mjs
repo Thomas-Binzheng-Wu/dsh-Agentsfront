@@ -12,6 +12,16 @@ const PAIRS_DIR = path.join(DM_DIR, 'pairs');
 const DM_READS = path.join(WECHAT_DATA, 'dm-reads.json');
 
 function readJson(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } }
+function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+// 只读自有属性：账号/对象 id 可能是 constructor / __proto__ 等原型上的名字，不能读到继承属性。
+function ownGet(obj, key) {
+  if (!isPlainObject(obj)) return undefined;
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+// 游标/消息序号统一要求：非负安全整数（JSON 里的数字；字符串、NaN、小数、负数、超出安全范围都不算）。
+export function isSafeDmSeq(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
 function readJsonl(file) {
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return []; }
@@ -44,7 +54,9 @@ export function dmThreadFile(meId, peerId) {
 
 // 读取某个方向（meId 看 peerId）的已读游标；没有记录为 0。
 export function dmReadCursor(meId, peerId) {
-  return Number(((readJson(DM_READS, {})[meId]) || {})[peerId] || 0);
+  const reads = readJson(DM_READS, {});
+  const v = ownGet(ownGet(reads, meId), peerId);
+  return isSafeDmSeq(v) ? v : 0;
 }
 
 // 收到的（不是自己发的）且在游标之后的消息数。
@@ -53,7 +65,7 @@ export function dmUnread(meId, peerId) {
   if (!msgs.length) return 0;
   const seen = dmReadCursor(meId, peerId);
   let n = 0;
-  for (const m of msgs) if (m && m.from !== meId && Number(m.seq) > seen) n++;
+  for (const m of msgs) if (m && m.from !== meId && isSafeDmSeq(m.seq) && m.seq > seen) n++;
   return n;
 }
 
@@ -61,13 +73,19 @@ export function dmUnread(meId, peerId) {
 export function markDmRead(meId, peerId) {
   const msgs = readJsonl(dmThreadFile(meId, peerId)).filter((m) => dmTextRecordFor(m, meId, peerId));
   if (!msgs.length) return;
-  const max = Math.max(...msgs.map((m) => Number(m.seq) || 0));
-  const reads = readJson(DM_READS, {});
-  const mine = reads[meId] || {};
-  if (Number(mine[peerId] || 0) !== max) {
-    reads[meId] = { ...mine, [peerId]: max };
-    writeJsonAtomic(DM_READS, reads);
-  }
+  const seqs = msgs.map((m) => m.seq).filter(isSafeDmSeq);
+  if (!seqs.length) return; // 没有任何合法序号：宁可不写，也不写 NaN/null
+  const max = Math.max(...seqs);
+  const raw = readJson(DM_READS, {});
+  const reads = isPlainObject(raw) ? raw : {};
+  const rawMine = ownGet(reads, meId);
+  const mine = isPlainObject(rawMine) ? rawMine : {};
+  if (ownGet(mine, peerId) === max) return;
+  // defineProperty：即使 id 是 '__proto__'，也写成自有数据属性，不改原型。
+  const nextMine = { ...mine };
+  Object.defineProperty(nextMine, peerId, { value: max, enumerable: true, configurable: true, writable: true });
+  Object.defineProperty(reads, meId, { value: nextMine, enumerable: true, configurable: true, writable: true });
+  writeJsonAtomic(DM_READS, reads);
 }
 
 export function dmUnreadList(accounts, meId) {
