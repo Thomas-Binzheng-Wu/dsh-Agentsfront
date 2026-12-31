@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Agents 前端 · 通知中心（notify）—— v0.3.0 第二步首轮：task blocked + DSH 主会话
+// Agents 前端 · 通知中心（notify）—— v0.3.0 第二步：task blocked / handoff 邀请 + DSH 主会话
 import { AGENT_CLI } from '../../core/paths.mjs'
 import { loadAccounts, findAccount, whoAmI } from '../../core/accounts.mjs'
 import * as L from './lib.mjs'
@@ -14,19 +14,20 @@ function localTime(iso) {
 }
 const STATE_ZH = { claimed: '已领取待投递', enqueued: '已入队', failed: '投递失败', unknown: '结果未知（不自动重发）', read: '已读', closed: '已关闭' }
 const HELP = [
-  '通知中心 notify —— AgentsFront v0.3.0 第二步（首轮只接 task blocked + DSH 主会话）',
+  '通知中心 notify —— AgentsFront v0.3.0 第二步（来源：task blocked / handoff 邀请；只投 DSH 主会话）',
   '',
   '用法：' + cli('notify <命令> [参数]'),
   '',
-  '  list [--json]             拉取我当前有效的待办（按已订阅来源）',
-  '                             读取即确认：把当前打开的唤醒标为已读，并确认已展示事项（已读≠阻塞解除）',
+  '  list [--json]             拉取我当前有效的待办（按已订阅来源：task blocked / handoff 邀请）',
+  '                             读取即确认：把当前打开的唤醒标为已读，并确认已展示事项（已读≠处理完；不代替 handoff accept）',
   '  show <wakeId> [--json]    看一次唤醒的详情（接收账号本人或主人；只读）',
   '  sweep [--json]            手动补查一次（clock 每 15 秒也会跑）：清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒',
   '',
-  '规则：默认 wake=false（watch 明确开启才允许唤醒）；原应用（任务板）管红点，notify 不新增未读；',
-  '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号同一来源最多一个打开唤醒（合并，不重复叫醒）；',
-  '已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读；微信机器人不用。',
-  '数据 data/notify/state.json；锁 data/notify/notify.lock；首轮唤醒经 dsh-collab inbox 投到账号的 DSH 主会话（不写私聊记录）。',
+  '规则：默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff）；原应用（任务板/交接单）管红点，notify 不新增未读；',
+  '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；',
+  '自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；',
+  'notify list 不改 handoff 未读游标、不接手；已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读；微信机器人不用。',
+  '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话（不写私聊记录）。',
 ].join('\n')
 
 const BOOL = new Set(['json', 'help'])
@@ -65,6 +66,9 @@ function resolveCaller(accounts, opts, { allowOwner = false } = {}) {
   return a
 }
 function itemLine(it) {
+  if (it && it.source === 'handoff') {
+    return '  · [handoff] ' + it.handoffId + ' · 邀请 ' + (it.fromName || it.from) + ' → 我 · 任务 ' + it.taskId + (it.title ? '「' + it.title + '」' : '') + ' · 有效至 ' + localTime(it.expiresAt) + '（' + cli('handoff show ' + it.handoffId) + ' / ' + cli('handoff accept ' + it.handoffId) + '）'
+  }
   const who = it.assignee ? (it.assigneeName || it.assignee) : '（未认领）'
   const why = String(it.reason || '').slice(0, 120)
   return '  · [task] ' + it.taskId + ' · 阻塞：' + why + ' — ' + it.title + '（负责 ' + who + '；负责人可处理' + (it.blockedBy ? '；由 ' + it.blockedBy + ' 标记' : '') + '；' + localTime(it.blockedAt) + '）'
@@ -76,14 +80,15 @@ function cmdList(accounts, argv) {
   const caller = resolveCaller(accounts, opts)
   const out = L.notifyList({ actor: caller })
   if (opts.json) { console.log(JSON.stringify(out, null, 2)); return }
-  console.log('通知 · ' + (caller.nickname || caller.id) + '（' + caller.id + '） · 当前待办 ' + out.count + ' 项' +
-    (out.subscribed ? '（订阅 task · ' + (out.wakeEnabled ? 'wake=true' : 'wake=false') + (out.paused ? ' · 已暂停' : '') + '）' : '（还没有订阅 task）'))
-  if (!out.subscribed) {
-    console.log('  还没订阅 task：先 ' + cli('watch add task --as ' + caller.id) + '（默认 wake=false，只亮任务板红点、不唤醒；要唤醒用 watch on task）')
+  const subs = out.subscriptions || []
+  const subDesc = subs.length ? subs.map((s) => s.source + ' ' + (s.wake ? 'wake=true' : 'wake=false') + (s.paused ? '（已暂停）' : '')).join(' · ') : '未订阅'
+  console.log('通知 · ' + (caller.nickname || caller.id) + '（' + caller.id + '） · 当前待办 ' + out.count + ' 项（' + subDesc + '）')
+  if (!subs.length) {
+    console.log('  还没订阅：先 ' + cli('watch add task --as ' + caller.id) + ' 或 ' + cli('watch add handoff --as ' + caller.id) + '（默认 wake=false，只看待办、不唤醒；要唤醒用 watch on <来源>）')
   }
-  if (!out.items.length) console.log('  目前没有仍有效的阻塞待办。')
+  if (!out.items.length) console.log('  目前没有仍有效的待办。')
   else for (const it of out.items) console.log(itemLine(it))
-  if (out.wake) console.log('  （本次查看已把唤醒 ' + out.wake.id + ' 标为已读：' + (STATE_ZH[out.wake.state] || out.wake.state) + '；已读不等于阻塞解除）')
+  if (out.wake) console.log('  （本次查看已把唤醒 ' + out.wake.id + ' 标为已读：' + (STATE_ZH[out.wake.state] || out.wake.state) + '；已读不等于已处理：task 回任务板、handoff 回 handoff accept/return）')
 }
 
 function cmdShow(accounts, argv) {
@@ -94,7 +99,8 @@ function cmdShow(accounts, argv) {
   if (!id) fail('用法：' + cli('notify show <wakeId>'))
   const w = L.notifyShow({ actor: caller, id })
   if (opts.json) { console.log(JSON.stringify({ ok: true, wake: w }, null, 2)); return }
-  console.log('唤醒 ' + w.id + ' [' + (STATE_ZH[w.state] || w.state) + '/' + w.state + '] · 账号 ' + w.account + ' · 来源 ' + w.source)
+  const sourceLabel = Array.isArray(w.sources) && w.sources.length ? w.sources.join(' / ') : (w.source || '—')
+  console.log('唤醒 ' + w.id + ' [' + (STATE_ZH[w.state] || w.state) + '/' + w.state + '] · 账号 ' + w.account + ' · 来源 ' + sourceLabel)
   console.log('  目标：' + JSON.stringify(w.target) + ' · entryId ' + (w.entryId || '—'))
   console.log('  创建 ' + localTime(w.createdAt) + (w.enqueuedAt ? ' · 入队 ' + localTime(w.enqueuedAt) : '') + (w.readAt ? ' · 已读 ' + localTime(w.readAt) : '') + (w.closedAt ? ' · 关闭 ' + localTime(w.closedAt) : ''))
   if (w.error) console.log('  错误/诊断：' + w.error)

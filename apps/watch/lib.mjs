@@ -8,7 +8,7 @@ import { acquireLock, releaseLock } from '../../core/lock.mjs'
 export const WATCH_DIR = path.join(DATA_ROOT, 'watch')
 export const SUBS_PATH = path.join(WATCH_DIR, 'subscriptions.json')
 export const LOCK_DIR = path.join(WATCH_DIR, 'watch.lock')
-export const SOURCES = ['task']
+export const SOURCES = ['task', 'handoff']
 
 export function emptyWatch() { return { version: 1, subscriptions: [] } }
 

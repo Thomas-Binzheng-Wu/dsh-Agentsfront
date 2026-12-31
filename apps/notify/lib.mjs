@@ -1,6 +1,6 @@
-// apps/notify/lib.mjs —— 通知中心（v0.3.0 第二步，首轮只接 task blocked + DSH 主会话）
+// apps/notify/lib.mjs —— 通知中心（v0.3.0 第二步；来源 task blocked + handoff 邀请；只投 DSH 主会话）
 // 数据：data/notify/state.json；锁：data/notify/notify.lock（写后评估、clock 补查、list 读取共用）
-// 第一轮只做「可重查状态 -> 空闲时一次唤醒」：任务板仍是唯一真相；唤醒只是提示去 notify list 拉当前有效事项。
+// 可重查状态 -> 空闲时一次唤醒：原应用（task/handoff）仍是唯一真相；唤醒只是提示去 notify list 拉当前有效事项。
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -8,6 +8,7 @@ import { AGENT_CLI, DATA_ROOT } from '../../core/paths.mjs'
 import { acquireLock, releaseLock } from '../../core/lock.mjs'
 import { loadAccounts } from '../../core/accounts.mjs'
 import * as T from '../task/lib.mjs'
+import * as H from '../handoff/lib.mjs'
 import * as W from '../watch/lib.mjs'
 import { INBOX_PATH, COLLAB_DIR, ROOMS_PATH, resolveDeliveryTarget, ensureOwnerToRoom, inboxHas } from '../../core/transport.mjs'
 import { workRuntimeFor, readWorkState, isPresenceMember } from '../../core/presence.mjs'
@@ -101,7 +102,7 @@ function isRelated(task, accountId) {
   return !!task && (task.creator === accountId || task.assignee === accountId)
 }
 
-export function collectValidItems(account, board) {
+export function collectTaskItems(account, board) {
   const items = []
   for (const t of (board && Array.isArray(board.tasks) ? board.tasks : [])) {
     if (!t || t.status !== 'blocked' || !isRelated(t, account.id)) continue
@@ -119,9 +120,73 @@ export function collectValidItems(account, board) {
   return items.sort((a, b) => String(a.blockedAt || '').localeCompare(String(b.blockedAt || '')) || String(a.taskId).localeCompare(String(b.taskId)))
 }
 
+// handoff 邀请：发给我的、可接手（复用 accept 前校验口径）、非自交接；快照冲突/过期不算有效项。
+export function collectHandoffItems(account, board, { accounts = null, now = Date.now() } = {}) {
+  const items = []
+  const accs = Array.isArray(accounts) ? accounts : loadAccounts()
+  for (const h of (board && Array.isArray(board.handoffs) ? board.handoffs : [])) {
+    if (!h || typeof h !== 'object' || h.to !== account.id) continue
+    if (h.from === h.to) continue
+    if (H.effectiveState(h, now) !== 'delivered') continue
+    if (H.handoffConflict({ rec: h, board, accounts: accs, now })) continue
+    const task = T.findTask(board, h.taskId)
+    items.push({
+      source: 'handoff', handoffId: h.id, seq: Number(h.seq) || 0,
+      from: h.from, fromName: h.fromName || h.from,
+      taskId: h.taskId, taskSeq: Number(h.taskSeq) || 0,
+      title: safe(task && task.title || ''), projectId: h.projectId || null,
+      deliveredAt: h.deliveredAt || null, expiresAt: h.expiresAt || null,
+      status: 'delivered',
+    })
+  }
+  return items.sort((a, b) => String(a.deliveredAt || '').localeCompare(String(b.deliveredAt || '')) || String(a.handoffId).localeCompare(String(b.handoffId)))
+}
+
+export function collectValidItems(account, board, { accounts = null, now = Date.now() } = {}) {
+  const tasks = collectTaskItems(account, board)
+  const handoffs = collectHandoffItems(account, board, { accounts, now })
+  const when = (it) => String(it.source === 'handoff' ? (it.deliveredAt || '') : (it.blockedAt || ''))
+  const order = { task: 0, handoff: 1 }
+  return [...tasks, ...handoffs].sort((a, b) => when(a).localeCompare(when(b)) || (order[a.source] - order[b.source]) || String(a.handoffId || a.taskId).localeCompare(String(b.handoffId || b.taskId)))
+}
+
+// known：按来源分组；兼容旧扁平格式 known[account][taskId]=episode（读时无损迁移到 task 组）。
+export function knownFor(state, accountId) {
+  const cur = state.known && state.known[accountId]
+  let task = {}
+  let handoff = {}
+  if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+    if (cur.task && typeof cur.task === 'object' && !Array.isArray(cur.task)) task = { ...cur.task }
+    if (cur.handoff && typeof cur.handoff === 'object' && !Array.isArray(cur.handoff)) handoff = { ...cur.handoff }
+    for (const [key, val] of Object.entries(cur)) {
+      if (key === 'task' || key === 'handoff') continue
+      if (typeof val === 'number' || typeof val === 'string') task[key] = val
+    }
+  }
+  if (!state.known || typeof state.known !== 'object') state.known = {}
+  state.known[accountId] = { task, handoff }
+  return state.known[accountId]
+}
+
+function itemStamp(it) {
+  return it.source === 'handoff' ? String(it.seq) : String(it.episode)
+}
+function knownStamp(known, it) {
+  return it.source === 'handoff' ? known.handoff[it.handoffId] : known.task[it.taskId]
+}
+function isKnownItem(known, it) {
+  return String(knownStamp(known, it)) === itemStamp(it)
+}
+function isFreshItem(known, it) {
+  return !isKnownItem(known, it)
+}
+
 function sameItems(a, b) {
-  const norm = (x) => JSON.stringify((Array.isArray(x) ? x : []).map((it) => ({
-    taskId: it.taskId, episode: it.episode, reason: it.reason, title: it.title, taskSeq: it.taskSeq,
+  const norm = (x) => JSON.stringify((Array.isArray(x) ? x : []).map((it) => (it.source === 'handoff' ? {
+    source: 'handoff', handoffId: it.handoffId, seq: it.seq, from: it.from, taskId: it.taskId, taskSeq: it.taskSeq,
+    title: it.title, deliveredAt: it.deliveredAt, expiresAt: it.expiresAt, status: it.status,
+  } : {
+    source: 'task', taskId: it.taskId, episode: it.episode, reason: it.reason, title: it.title, taskSeq: it.taskSeq,
     assignee: it.assignee, blockedAt: it.blockedAt, status: it.status,
   })))
   return norm(a) === norm(b)
@@ -168,9 +233,9 @@ export function deliverDshWake(account, wake, { now = Date.now() } = {}) {
   const count = Array.isArray(wake.items) ? wake.items.length : 0
   const text = [
     '@' + nickname + ' 【Agents 前端 · 通知唤醒 ' + wake.id + '】',
-    'task blocked 有需要处理的待办（当前 ' + count + ' 项，以拉取时为准）。',
+    '有需要处理的待办（当前 ' + count + ' 项，以拉取时为准）。',
     '请运行：node "' + AGENT_CLI + '" notify list --as ' + account.id,
-    '查看当前有效事项（这会把这一个唤醒标为已读；已读不代表阻塞解除，解除请回任务板操作）。',
+    '查看当前有效事项（task blocked / handoff 邀请等；这会把这一个唤醒标为已读；已读不代表已处理，task/handoff 仍回原应用处理）。',
     '这是 Agents 前端「通知」的唤醒，不是私聊或群聊；不要用 collab.mjs say 回复。',
   ].join('\n')
   const entry = {
@@ -193,6 +258,11 @@ function wakeOpenFor(state, accountId) {
     .sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0))[0] || null
 }
 
+function sourcesOf(items) {
+  const sources = [...new Set((Array.isArray(items) ? items : []).map((x) => (x && x.source) || 'task'))]
+  return { source: sources.length === 1 ? sources[0] : 'mixed', sources }
+}
+
 function createWake(state, account, route, items, now) {
   let id = null
   for (let n = 0; n < 50; n++) {
@@ -202,8 +272,9 @@ function createWake(state, account, route, items, now) {
   }
   if (!id) throw new Error('生成唤醒 ID 失败，请重试')
   const at = iso(now)
+  const { source, sources } = sourcesOf(items)
   return {
-    id, seq: Number(state.lastSeq), account: account.id, source: 'task',
+    id, seq: Number(state.lastSeq), account: account.id, source, sources,
     target: { kind: 'dsh', sessionId: route.member.sessionId, room: 'owner-to-' + account.id },
     state: 'claimed', items: items.map((x) => ({ ...x })),
     entryId: 'notify-' + id,
@@ -213,17 +284,18 @@ function createWake(state, account, route, items, now) {
   }
 }
 
-function recheckForEnqueue(account, state, now) {
+function recheckForEnqueue(account, state, now, accounts = null) {
   const wres = W.readWatch()
   if (wres.error) return { ok: false, reason: 'read-watch' }
-  const sub = W.findSub(wres.watch, account.id, 'task')
-  if (!sub || sub.wake !== true || sub.paused === true) return { ok: false, reason: 'subscription-not-waking' }
+  const wakeSources = new Set(W.listSubs(wres.watch, account.id)
+    .filter((s) => s && s.wake === true && s.paused !== true).map((s) => s.source))
+  if (!wakeSources.size) return { ok: false, reason: 'subscription-not-waking' }
   const bres = T.readBoard()
   if (bres.error) return { ok: false, reason: 'read-board' }
-  const items = collectValidItems(account, bres.board)
+  const items = collectValidItems(account, bres.board, { accounts, now }).filter((it) => wakeSources.has(it.source))
   if (!items.length) return { ok: false, reason: 'no-valid-items' }
-  const known = (state.known && state.known[account.id]) || {}
-  if (!items.some((it) => String(known[it.taskId]) !== String(it.episode))) return { ok: false, reason: 'already-known' }
+  const known = knownFor(state, account.id)
+  if (!items.some((it) => isFreshItem(known, it))) return { ok: false, reason: 'already-known' }
   const idle = targetIdleFor(account, now)
   if (idle.state !== 'idle') return { ok: false, reason: 'not-idle:' + idle.state }
   return { ok: true, items }
@@ -271,18 +343,28 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
     // 2) 逐账号（成员 Agent）评估
     for (const account of accountsList) {
       if (!account || account.kind) continue
-      const sub = W.findSub(watchDoc, account.id, 'task')
-      const items = collectValidItems(account, board)
-      if (!state.known[account.id] || typeof state.known[account.id] !== 'object') state.known[account.id] = {}
-      const known = state.known[account.id]
+      const subs = W.listSubs(watchDoc, account.id)
+      const wakeSources = new Set(subs.filter((s) => s.wake === true && s.paused !== true).map((s) => s.source))
+      const allItems = collectValidItems(account, board, { accounts: accountsList, now })
+      // 唤醒/合并提示只并入已同意唤醒（wake=true 且未暂停）的来源；task --wake 不继承到 handoff，反之亦然
+      const items = allItems.filter((it) => wakeSources.has(it.source))
+      const known = knownFor(state, account.id)
       // 清理已解除/不再相关任务的 known（同一任务重新阻塞会产生新的 episode）
-      for (const key of Object.keys(known)) {
+      for (const key of Object.keys(known.task)) {
         const t = T.findTask(board, key)
-        if (!t || t.status !== 'blocked' || !isRelated(t, account.id)) delete known[key]
+        if (!t || t.status !== 'blocked' || !isRelated(t, account.id)) delete known.task[key]
       }
+      // 清理不再有效/不再可接手/自交接的 handoff known
+      const validHandoffIds = new Set(allItems.filter((x) => x.source === 'handoff').map((x) => x.handoffId))
+      for (const id of Object.keys(known.handoff)) if (!validHandoffIds.has(id)) delete known.handoff[id]
       let open = wakeOpenFor(state, account.id)
       if (open) {
-        if (!sameItems(open.items, items)) { open.items = items.map((x) => ({ ...x })); open.updatedAt = nowIso }
+        if (!sameItems(open.items, items)) {
+          open.items = items.map((x) => ({ ...x }))
+          const ss = sourcesOf(items)
+          open.source = ss.source; open.sources = ss.sources
+          open.updatedAt = nowIso
+        }
         if (!items.length) {
           open.state = 'closed'; open.closedAt = nowIso; open.closeReason = 'no-valid-items'; open.updatedAt = nowIso
           pushHistory(open, 'closed', 'no-valid-items', nowIso)
@@ -290,11 +372,9 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
           open = null
         }
       }
-      const canWake = !!(sub && sub.wake === true && sub.paused !== true)
-      if (!canWake) continue
+      const fresh = items.filter((it) => isFreshItem(known, it))
+      if (!fresh.length) continue
       if (!open) {
-        const fresh = items.filter((it) => String(known[it.taskId]) !== String(it.episode))
-        if (!fresh.length) continue
         const idle = targetIdleFor(account, now)
         if (idle.state !== 'idle') {
           results.push({ account: account.id, action: 'deferred', reason: idle.state, error: idle.error || null })
@@ -304,7 +384,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
         const wake = createWake(state, account, idle.route, items, now)
         state.wakes.push(wake)
         writeNotifyState(state)
-        const recheck = recheckForEnqueue(account, state, now)
+        const recheck = recheckForEnqueue(account, state, now, accountsList)
         if (!recheck.ok) {
           wake.state = 'closed'; wake.closedAt = nowIso; wake.closeReason = 'recheck-failed:' + recheck.reason; wake.updatedAt = nowIso
           pushHistory(wake, 'closed', wake.closeReason, nowIso)
@@ -313,6 +393,10 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
           continue
         }
         wake.items = recheck.items.map((x) => ({ ...x }))
+        {
+          const ss = sourcesOf(wake.items)
+          wake.source = ss.source; wake.sources = ss.sources
+        }
         try {
           const dr = deliver(account, wake, { now, accounts: accountsList })
           wake.state = 'enqueued'; wake.enqueuedAt = nowIso; wake.error = null; wake.updatedAt = nowIso
@@ -332,9 +416,11 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
       if (open.state === 'failed' && items.length) {
         const idle = targetIdleFor(account, now)
         if (idle.state === 'idle') {
-          const recheck = recheckForEnqueue(account, state, now)
+          const recheck = recheckForEnqueue(account, state, now, accountsList)
           if (recheck.ok) {
             open.items = recheck.items.map((x) => ({ ...x }))
+            const ss = sourcesOf(open.items)
+            open.source = ss.source; open.sources = ss.sources
             try {
               const dr = deliver(account, open, { now, accounts: accountsList })
               open.state = 'enqueued'; open.enqueuedAt = nowIso; open.error = null; open.updatedAt = nowIso
@@ -366,6 +452,12 @@ export function notifyAfterTaskChange() {
   catch (e) { return { ok: false, error: safe(e && e.message || e) } }
 }
 
+/** 写后立即评估（handoff CLI 调用：deliver/accept/return/withdraw）；不抛错给调用方。 */
+export function notifyAfterHandoffChange() {
+  try { return evaluateNotify({ trigger: 'handoff-write' }) }
+  catch (e) { return { ok: false, error: safe(e && e.message || e) } }
+}
+
 // ── 读取（list = 拉取当前有效事项；读取即确认已读） ──────────────────
 
 export function notifyList({ actor, now = Date.now() }) {
@@ -377,8 +469,10 @@ export function notifyList({ actor, now = Date.now() }) {
     if (bres.error) throw new Error(bres.error)
     const wres = W.readWatch()
     if (wres.error) throw new Error(wres.error)
-    const sub = W.findSub(wres.watch, actor.id, 'task')
-    const items = sub ? collectValidItems(actor, bres.board) : []
+    const subs = W.listSubs(wres.watch, actor.id).filter((s) => W.SOURCES.includes(s.source))
+    const subSources = new Set(subs.map((s) => s.source))
+    const taskSub = W.findSub(wres.watch, actor.id, 'task')
+    const items = subSources.size ? collectValidItems(actor, bres.board, { accounts: loadAccounts(), now }).filter((it) => subSources.has(it.source)) : []
     const open = wakeOpenFor(state, actor.id)
     const nowIso = iso(now)
     let wakeOut = null
@@ -387,15 +481,19 @@ export function notifyList({ actor, now = Date.now() }) {
       pushHistory(open, 'read', 'notify list', nowIso)
       wakeOut = { ...open }
     }
-    if (sub) {
-      if (!state.known[actor.id] || typeof state.known[actor.id] !== 'object') state.known[actor.id] = {}
-      for (const it of items) state.known[actor.id][it.taskId] = it.episode
+    if (subs.length) {
+      const known = knownFor(state, actor.id)
+      for (const it of items) {
+        if (it.source === 'handoff') known.handoff[it.handoffId] = it.seq
+        else known.task[it.taskId] = it.episode
+      }
     }
     writeNotifyState(state)
     return {
       ok: true,
       account: { id: actor.id, nickname: actor.nickname || actor.id },
-      subscribed: !!sub, wakeEnabled: !!(sub && sub.wake === true), paused: !!(sub && sub.paused === true),
+      subscriptions: subs, subscribed: subs.length > 0,
+      wakeEnabled: !!(taskSub && taskSub.wake === true), paused: !!(taskSub && taskSub.paused === true),
       count: items.length, items, wake: wakeOut,
     }
   })

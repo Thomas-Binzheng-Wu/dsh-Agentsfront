@@ -5,6 +5,7 @@ import { AGENT_CLI } from '../../core/paths.mjs'
 import { loadAccounts, findAccount, whoAmI } from '../../core/accounts.mjs'
 import * as T from '../task/lib.mjs'
 import * as L from './lib.mjs'
+import { notifyAfterHandoffChange } from '../notify/lib.mjs'
 
 const cli = (s) => 'node "' + AGENT_CLI + '" ' + s
 function fail(msg) { console.error(String(msg)); process.exit(1) }
@@ -40,6 +41,7 @@ const HELP = [
   '选项：--as <账号> 指定调用者（默认按当前目录认人）；--json 机器可读输出。',
   '规则：全程 board.lock；送达/接手遇到项目校验按 project.lock → board.lock；删任务/缺 seq/改派后改回都按冲突。',
   '未读：只挂红点不叫醒；handoff 红点=发给我的待接手邀请（handoff list 清零；show 不清）。',
+  '通知：handoff 邀请可单独 watch add handoff --wake（默认不唤醒；task --wake 不继承；自交接只留红点）。',
 ].join('\n')
 
 const BOOL = new Set(['json', 'help'])
@@ -156,6 +158,7 @@ function cmdDeliver(accounts, argv) {
   const id = parseHandoffOrFail(opts.pos[0])
   const ttlMs = opts.ttl === undefined ? L.TTL_DEFAULT_MS : L.parseTtl(opts.ttl)
   const res = L.deliverHandoff({ accounts, actor: caller, draftId: id, ttlMs })
+  notifyAfterHandoffChange()
   if (opts.json) { console.log(JSON.stringify({ ok: true, ...res }, null, 2)); return }
   const h = res.handoff
   if (res.alreadyDelivered) {
@@ -172,7 +175,7 @@ function cmdList(accounts, argv) {
   if (opts.help) { console.log(HELP); return }
   const caller = resolveCaller(accounts, opts)
   const states = parseStateList(opts.state)
-  const res = L.listHandoffs({ actor: caller, states })
+  const res = L.listHandoffs({ actor: caller, states, accounts })
   if (opts.json) { console.log(JSON.stringify({ ok: true, caller: { id: caller.id, nickname: caller.nickname }, count: res.handoffs.length, clearedUnread: res.cleared, handoffs: res.handoffs }, null, 2)); return }
   if (!res.handoffs.length) {
     console.log('交接单 · ' + caller.nickname + '：没有符合条件的交接单。')
@@ -181,9 +184,18 @@ function cmdList(accounts, argv) {
   }
   console.log('交接单 · ' + caller.nickname + '（' + caller.id + '） · ' + res.handoffs.length + ' 份')
   for (const h of res.handoffs) {
-    console.log('  ' + h.id + '  [' + (STATE_ZH[h.effectiveState] || h.effectiveState) + '/' + h.effectiveState + ']  ' + (h.fromName || h.from) + ' → ' + (h.toName || h.to) + ' · 任务 ' + h.taskId + ' · 送达 ' + localTime(h.deliveredAt) + ' · 有效至 ' + localTime(h.expiresAt))
+    const conflictNote = h.conflict
+      ? ' · 冲突：' + (h.conflict.kind === 'task-missing' ? '任务已删除（需发起人撤回）' : '任务或条件已变化（需发起人撤回，核对后按需重新发起）')
+      : ''
+    console.log('  ' + h.id + '  [' + (STATE_ZH[h.effectiveState] || h.effectiveState) + '/' + h.effectiveState + ']  ' + (h.fromName || h.from) + ' → ' + (h.toName || h.to) + ' · 任务 ' + h.taskId + ' · 送达 ' + localTime(h.deliveredAt) + ' · 有效至 ' + localTime(h.expiresAt) + conflictNote)
   }
-  console.log('  详情 ' + cli('handoff show <id>') + ' · 接手 ' + cli('handoff accept <id>') + ' · 退回 ' + cli('handoff return <id> --reason "…"') + ' · 撤回 ' + cli('handoff withdraw <id>'))
+  const delivered = res.handoffs.filter((h) => h.effectiveState === 'delivered')
+  const anyCanAccept = delivered.some((h) => !h.conflict && h.to === caller.id)
+  const anyCanWithdraw = delivered.some((h) => h.from === caller.id)
+  const hints = ['详情 ' + cli('handoff show <id>')]
+  if (anyCanAccept) hints.push('接手 ' + cli('handoff accept <id>'), '退回 ' + cli('handoff return <id> --reason "…"'))
+  if (anyCanWithdraw) hints.push('撤回 ' + cli('handoff withdraw <id>'))
+  console.log('  ' + hints.join(' · '))
   if (res.cleared) console.log('  （已清掉你的交接单未读 ' + res.cleared + ' 条）')
 }
 
@@ -192,7 +204,7 @@ function cmdShow(accounts, argv) {
   if (opts.help) { console.log(HELP); return }
   const caller = resolveCaller(accounts, opts)
   const id = parseHandoffOrFail(opts.pos[0])
-  const h = L.showHandoff({ actor: caller, id })
+  const h = L.showHandoff({ actor: caller, id, accounts })
   if (opts.json) { console.log(JSON.stringify({ ok: true, handoff: h }, null, 2)); return }
   console.log('交接单 ' + h.id + ' [' + (STATE_ZH[h.effectiveState] || h.effectiveState) + '/' + h.effectiveState + ']')
   console.log('  ' + (h.fromName || h.from) + ' → ' + (h.toName || h.to) + (h.projectId ? ' · 项目 ' + h.projectId : ''))
@@ -211,7 +223,18 @@ function cmdShow(accounts, argv) {
   if (h.hiddenRefCount) console.log('  （另有 ' + h.hiddenRefCount + ' 条引用无权查看，已隐藏）')
   console.log('  历史：')
   for (const e of (h.history || [])) console.log('    - ' + localTime(e.at) + ' ' + (e.byName || e.by) + '：' + e.action + (e.note ? ' — ' + e.note : ''))
-  if (h.effectiveState === 'delivered') console.log('  处理：' + cli('handoff accept ' + h.id) + ' · ' + cli('handoff return ' + h.id + ' --reason "…"') + ' · 发起人可 ' + cli('handoff withdraw ' + h.id))
+  if (h.effectiveState === 'delivered') {
+    if (h.conflict) {
+      console.log('  ' + h.conflict.message)
+      if (caller.id === h.from) console.log('  处理：' + cli('handoff withdraw ' + h.id))
+    } else {
+      const hints = []
+      if (caller.id === h.to) hints.push(cli('handoff accept ' + h.id), cli('handoff return ' + h.id + ' --reason "…"'))
+      if (caller.id === h.from) hints.push(cli('handoff withdraw ' + h.id))
+      if (hints.length) console.log('  处理：' + hints.join(' · '))
+      else console.log('  处理：仅指定接收人可接手/退回；发起人可撤回。')
+    }
+  }
 }
 
 function cmdAccept(accounts, argv) {
@@ -220,6 +243,7 @@ function cmdAccept(accounts, argv) {
   const caller = resolveCaller(accounts, opts)
   const id = parseHandoffOrFail(opts.pos[0])
   const res = L.acceptHandoff({ accounts, actor: caller, id })
+  notifyAfterHandoffChange()
   if (res.expired) fail(res.message)
   if (opts.json) { console.log(JSON.stringify({ ok: true, handoff: res.handoff, task: res.task }, null, 2)); return }
   console.log('✔ 已接手交接单 ' + res.handoff.id + '：任务 ' + res.task.id + '「' + res.task.title + '」负责人 → ' + res.task.assigneeName + '（状态 ' + res.task.status + '）')
@@ -232,6 +256,7 @@ function cmdReturn(accounts, argv) {
   const caller = resolveCaller(accounts, opts)
   const id = parseHandoffOrFail(opts.pos[0])
   const res = L.returnHandoff({ accounts, actor: caller, id, reason: opts.reason === undefined ? '' : wf(opts.reason) })
+  notifyAfterHandoffChange()
   if (res.expired) fail(res.message)
   if (opts.json) { console.log(JSON.stringify({ ok: true, handoff: res.handoff }, null, 2)); return }
   console.log('✔ 已退回交接单 ' + res.handoff.id + '（任务负责人不变）：' + res.handoff.resolutionNote)
@@ -243,6 +268,7 @@ function cmdWithdraw(accounts, argv) {
   const caller = resolveCaller(accounts, opts)
   const id = parseHandoffOrFail(opts.pos[0])
   const res = L.withdrawHandoff({ accounts, actor: caller, id })
+  notifyAfterHandoffChange()
   if (res.expired) fail(res.message)
   if (opts.json) { console.log(JSON.stringify({ ok: true, handoff: res.handoff }, null, 2)); return }
   console.log('✔ 已撤回交接单 ' + res.handoff.id + '（任务负责人不变）')

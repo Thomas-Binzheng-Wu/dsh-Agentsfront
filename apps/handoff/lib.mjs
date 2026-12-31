@@ -7,7 +7,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { DATA_ROOT } from '../../core/paths.mjs'
 import { acquireLock, releaseLock } from '../../core/lock.mjs'
-import { findAccount } from '../../core/accounts.mjs'
+import { findAccount, loadAccounts } from '../../core/accounts.mjs'
 import * as T from '../task/lib.mjs'
 import * as P from '../project/lib.mjs'
 
@@ -137,6 +137,41 @@ export function canViewHandoff(rec, caller) {
 function isAgentAccount(account) { return !!account && !account.kind }
 function canManageTask(task, account) {
   return !!task && !!account && (account.kind === 'owner' || task.creator === account.id || task.assignee === account.id)
+}
+
+// 待接手邀请当前是否仍可接手/退回（只读；复用 accept/return 前的快照与权限口径）。
+// 返回 null = 可接手；否则 { kind, message } 说明冲突（task-missing / task-changed / changed）。
+export function handoffConflict({ rec, board, accounts = null, projects = undefined, now = Date.now() } = {}) {
+  if (!rec || rec.state !== 'delivered') return null
+  if (effectiveState(rec, now) !== 'delivered') return null
+  const task = T.findTask(board, rec.taskId)
+  if (!task) return { kind: 'task-missing', message: '任务已删除，无法接手或退回。请联系发起人撤回旧邀请。' }
+  if (!Number.isFinite(Number(task.seq)) || Number(task.seq) !== Number(rec.taskSeq) ||
+      (task.assignee ?? null) !== (rec.taskAssignee ?? null) || task.status === 'done') {
+    return { kind: 'task-changed', message: '任务已变化，无法接手或退回。请联系发起人撤回旧邀请，核对后按需重新发起。' }
+  }
+  const accs = Array.isArray(accounts) ? accounts : loadAccounts()
+  const from = findAccount(accs, rec.from)
+  if (!from || from.kind === 'bridge' || !canManageTask(task, from)) {
+    return { kind: 'changed', message: '交接条件已变化，无法接手或退回。请联系发起人撤回旧邀请，核对后按需重新发起。' }
+  }
+  const target = findAccount(accs, rec.to)
+  if (!target || !isAgentAccount(target)) {
+    return { kind: 'changed', message: '交接条件已变化，无法接手或退回。请联系发起人撤回旧邀请，核对后按需重新发起。' }
+  }
+  if (rec.projectId) {
+    let projectsDoc = projects
+    if (projectsDoc === undefined) {
+      const pr = P.readProjects()
+      if (pr && pr.error) return { kind: 'changed', message: '交接条件已变化，无法接手或退回。请联系发起人撤回旧邀请，核对后按需重新发起。' }
+      projectsDoc = pr && pr.projects
+    }
+    const project = P.findProject(projectsDoc, rec.projectId)
+    if (!project || !P.isProjectMember(project, rec.from) || !P.isProjectMember(project, rec.to)) {
+      return { kind: 'changed', message: '交接条件已变化，无法接手或退回。请联系发起人撤回旧邀请，核对后按需重新发起。' }
+    }
+  }
+  return null
 }
 
 export function unreadHandoffs(board, seenDoc, accountId, now = Date.now()) {
@@ -467,19 +502,21 @@ export function withdrawHandoff({ accounts, actor, id }) {
 
 // ── 查询 ────────────────────────────────────────────────────────────
 
-export function listHandoffs({ actor, states = null }) {
+export function listHandoffs({ actor, states = null, accounts = null }) {
   fs.mkdirSync(T.TASK_DIR, { recursive: true })
   const token = acquireBoardLock()
   try {
     const { board, error } = T.readBoard()
     if (error) throw new Error(error)
     const now = Date.now()
+    const accs = Array.isArray(accounts) ? accounts : loadAccounts()
     let list = (board.handoffs || []).filter((h) => h && typeof h === 'object' && canViewHandoff(h, actor))
     if (states && states.length) list = list.filter((h) => states.includes(effectiveState(h, now)))
     list = [...list].sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0))
     const out = list.map((h) => {
       const f = P.filterVisibleRefs(h.refs, actor)
-      return { ...h, refs: f.visible, hiddenRefCount: f.hiddenCount, effectiveState: effectiveState(h, now) }
+      const conflict = handoffConflict({ rec: h, board, accounts: accs, now })
+      return { ...h, refs: f.visible, hiddenRefCount: f.hiddenCount, effectiveState: effectiveState(h, now), ...(conflict ? { conflict } : {}) }
     })
     let cleared = 0
     if (!states || !states.length) {
@@ -494,12 +531,15 @@ export function listHandoffs({ actor, states = null }) {
   } finally { try { releaseLock(T.LOCK_DIR, token) } catch { } }
 }
 
-export function showHandoff({ actor, id }) {
+export function showHandoff({ actor, id, accounts = null }) {
   const { board, error } = T.readBoard()
   if (error) throw new Error(error)
   const rec = (board.handoffs || []).find((h) => h && h.id === id)
   if (!rec) throw new Error('找不到交接单：' + id)
   if (!canViewHandoff(rec, actor)) throw new Error('无权查看这份交接单（只有发起人、接收人或主人）')
   const f = P.filterVisibleRefs(rec.refs, actor)
-  return { ...rec, refs: f.visible, hiddenRefCount: f.hiddenCount, effectiveState: effectiveState(rec, Date.now()) }
+  const now = Date.now()
+  const accs = Array.isArray(accounts) ? accounts : loadAccounts()
+  const conflict = handoffConflict({ rec, board, accounts: accs, now })
+  return { ...rec, refs: f.visible, hiddenRefCount: f.hiddenCount, effectiveState: effectiveState(rec, now), ...(conflict ? { conflict } : {}) }
 }

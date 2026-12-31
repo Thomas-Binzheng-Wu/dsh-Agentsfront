@@ -14,7 +14,7 @@ function localTime(iso) {
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
 }
 const HELP = [
-  '事件订阅 watch —— 按来源订阅事件（v0.3.0 第二步，首轮只接 task=任务受阻）',
+  '事件订阅 watch —— 按来源订阅事件（task=任务受阻、handoff=交接邀请）',
   '',
   '用法：' + cli('watch <命令> [参数]'),
   '',
@@ -24,9 +24,9 @@ const HELP = [
   '  pause <来源> / resume <来源>    暂停 / 恢复该来源的通知（暂停期间不新建唤醒）',
   '  rm <来源>                       退订',
   '',
-  '来源：' + L.SOURCES.join(' / ') + '（task = 任务板 task blocked）',
+  '来源：' + L.SOURCES.join(' / ') + '（task = 任务板 task blocked；handoff = 发给我、仍可接手的交接邀请）',
   '选项：--as <账号> 指定调用者（默认按当前目录认人）；--json 机器可读输出。',
-  '默认 wake=false；只有订阅 wake=true、未暂停、且你的 DSH 主会话空闲，notify 才会投递唤醒。',
+  '默认 wake=false；两个来源各自订阅/开关/暂停（task --wake 不继承到 handoff）；只有订阅 wake=true、未暂停、且你的 DSH 主会话空闲，notify 才会投递唤醒。',
   '订阅本身不产生未读红点（红点仍由原应用管）；微信机器人/主人不用。',
 ].join('\n')
 
@@ -66,7 +66,7 @@ function resolveMember(accounts, opts) {
 }
 function parseSource(raw) {
   const s = String(raw ?? '').trim().toLowerCase()
-  if (!L.SOURCES.includes(s)) fail('不支持的订阅来源：' + raw + '（目前只支持 ' + L.SOURCES.join(' / ') + '：task=任务受阻）')
+  if (!L.SOURCES.includes(s)) fail('不支持的订阅来源：' + raw + '（目前只支持 ' + L.SOURCES.join(' / ') + '：task=任务受阻、handoff=交接邀请）')
   return s
 }
 function subLine(s) {
@@ -99,7 +99,7 @@ function cmdList(accounts, argv) {
   if (error) fail(error)
   const subs = L.listSubs(watch, caller.id)
   if (opts.json) { console.log(JSON.stringify({ ok: true, caller: { id: caller.id, nickname: caller.nickname }, count: subs.length, subscriptions: subs }, null, 2)); return }
-  if (!subs.length) { console.log('订阅 · ' + caller.nickname + '：还没有订阅（' + cli('watch add task') + '；默认 wake=false）'); return }
+  if (!subs.length) { console.log('订阅 · ' + caller.nickname + '：还没有订阅（' + cli('watch add task') + ' / ' + cli('watch add handoff') + '；默认 wake=false）'); return }
   console.log('订阅 · ' + caller.nickname + '（' + caller.id + '）')
   for (const s of subs) console.log(subLine(s))
   console.log('  开启/关闭唤醒 ' + cli('watch on <来源>') + ' / ' + cli('watch off <来源>') + ' · 暂停 ' + cli('watch pause <来源>') + ' · 退订 ' + cli('watch rm <来源>'))

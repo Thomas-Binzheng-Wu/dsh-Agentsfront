@@ -1,5 +1,20 @@
 # Changelog
 
+## 未发布 — watch/notify 第二轮（handoff 邀请）
+
+- 范围（白龙 2026-12-31 建议 + 主人拍板）：来源新增 `handoff` 邀请，沿用现有 DSH 主会话接收端；不扩 transport，鱼的专用会话暂不接入。
+- watch：新增来源 `handoff`（`add handoff [--wake]` / `on|off` / `pause|resume` / `rm`）；**按来源独立订阅，默认 `wake=false`**，已有 `task --wake` 不继承到 handoff（反之亦然）；不产生未读。
+- notify 有效项：handoff 仅发给我的 `delivered` 且仍可接手（复用 accept 前校验：任务存在、seq/负责人快照一致、非 done、发起人仍有管理权、项目成员仍有效）且非自交接；快照冲突/过期不唤醒、不列入 `notify list`、不计有效项数。
+- 自交接：只保留 handoff 原生红点；即使开启 `handoff --wake` 也不触发唤醒、不并入已有 task 唤醒；未来会话仍可从 `handoff list/show` 接手（验收仍按 `handoff-accepted` 恰一条 + `task.seq` 推进一次）。
+- 合并：同一账号跨来源最多一个打开唤醒；已有 task 唤醒时新 handoff 邀请只并入 items（只并入 `wake=true` 且未暂停的来源）；邀请失效后只留仍有效 task，全部失效时关闭打开唤醒、不再投递；唤醒正文改为通用「有需要处理的待办（当前 N 项，以拉取时为准）」，items 每项带 `source`（task/handoff）且各自可查。
+- 触发：handoff 写成功（`deliver`/`accept`/`return`/`withdraw`）后立即评估；task 写后的评估同时重算 handoff 快照有效性（任务改派/完成/删除会让邀请失效）；`memo clock` 的补查同时评估两个来源。
+- `known` 改为分来源结构（task → 阻塞 episode；handoff → 邀请 id）；读时无损迁移旧扁平 `known[account][taskId]`；解除/接受/撤回/过期/冲突后清理。
+- handoff 详情：快照冲突但 `delivered`/未过期/未读 → 红点保留；`handoff show/list` 隐去不可用的 `accept`/`return`（`returnHandoff` 同样按快照冲突拒绝），显示「任务已变化，无法接手或退回。请联系发起人撤回旧邀请，核对后按需重新发起。」；任务已删除只提示撤回、不提示重发；仅发起人显示 `withdraw` 入口；过期按 `effectiveState` 自然不计红点，记录可仍为 `delivered`。notify 不改 handoff `seen.json` 游标、不写 board 标过期。
+- 测试：`test/watch-notify.test.mjs` 7→15 项（新增 handoff 独立订阅、邀请唤醒/list 不清红点/accept 收尾、task/handoff 订阅互不继承、自交接不唤醒不并入、忙时撤回不醒/有效补醒、快照冲突与过期不醒+详情文案+删除只撤回、合并唤醒失效与全失效不投递、旧 known 扁平迁移）；全量 **78/78**。
+- 运行注意：`memo clock` 是常驻进程，更新 notify/watch 代码后须 `memo clock stop` 再 `start` 才会加载新代码（写后立即评估走 CLI 新代码，但 clock 补查仍旧代码直到重启；本轮真机 E2E 因此先等了 9 分钟，重启后立刻补发）。
+- 真机 E2E：阿衡开启 `watch handoff --wake`，阿勘送达 `h-mybmu2ky-5ec4`（任务 `t-mybmscbj-7e97`）；忙时暂缓，clock 重启后 22:11:34 领取 `wake-3-1c3f` 入队（回执 ok），`notify list` 显示 handoff 项且 handoff 红点仍在 → `handoff accept` → `task done`（history `add → handoff-accepted → done`）；之后无打开唤醒、无 notify/watch 未读。自交接真机 `h-mybn7hno-743f` 只留红点、不唤醒不列 `notify list`，撤回+删任务后清理。
+- 版本号/tag 未动（待主人定 v0.3.1 或后续版本）。
+
 ## v0.3.0 — 2026-12-31
 
 ### 第二步首轮：watch + notify

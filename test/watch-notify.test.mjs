@@ -47,6 +47,8 @@ function makeEnv() {
   const notifyJson = (args) => runJson('notify', args)
   const task = (args) => runApp('task', args)
   const taskJson = (args) => runJson('task', args)
+  const handoff = (args) => runApp('handoff', args)
+  const handoffJson = (args) => runJson('handoff', args)
   const status = (who) => {
     const r = runApp('status', ['--as', who, '--json'])
     try { return JSON.parse(r.stdout) } catch { return null }
@@ -57,6 +59,8 @@ function makeEnv() {
   }
   const notifyState = () => { try { return JSON.parse(fs.readFileSync(path.join(data, 'notify', 'state.json'), 'utf8')) } catch { return null } }
   const writeNotifyState = (s) => { fs.mkdirSync(path.join(data, 'notify'), { recursive: true }); fs.writeFileSync(path.join(data, 'notify', 'state.json'), JSON.stringify(s, null, 2)) }
+  const board = () => JSON.parse(fs.readFileSync(path.join(data, 'task', 'board.json'), 'utf8'))
+  const writeBoard = (b) => fs.writeFileSync(path.join(data, 'task', 'board.json'), JSON.stringify(b, null, 2))
   const startWork = (who, label = 'test-turn') => {
     const r = runJson('presence', ['hook', 'start', '--as', who, '--ttl', '10m', '--label', label])
     assert.equal(r.code, 0, r.out)
@@ -70,14 +74,34 @@ function makeEnv() {
   }
   const setIdle = (who) => { const lease = startWork(who); endWork(who, lease) }
   const setBusy = (who) => startWork(who)
-  return { root, data, ws, env, runApp, runJson, watch, watchJson, notify, notifyJson, task, taskJson, status, appCount, inboxEntries, notifyState, writeNotifyState, startWork, endWork, setIdle, setBusy, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
+  return { root, data, ws, env, runApp, runJson, watch, watchJson, notify, notifyJson, task, taskJson, handoff, handoffJson, status, appCount, inboxEntries, notifyState, writeNotifyState, board, writeBoard, startWork, endWork, setIdle, setBusy, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
 }
 
-function subscribeWake(env, who = 'aheng', wake = true) {
-  const args = ['add', 'task', ...(wake ? ['--wake'] : []), '--as', who]
+function subscribeSourceWake(env, who = 'aheng', source = 'task', wake = true) {
+  const args = ['add', source, ...(wake ? ['--wake'] : []), '--as', who]
   const r = env.watchJson(args)
   assert.equal(r.code, 0, r.out)
   return r.json.subscription
+}
+function subscribeWake(env, who = 'aheng', wake = true) {
+  return subscribeSourceWake(env, who, 'task', wake)
+}
+
+function makeInvite(env, { from = 'qwen', to = 'aheng', title = '交接邀请', task = null } = {}) {
+  const t = task || env.taskJson(['add', title, '--as', from, '--to', from]).json.task
+  const dr = env.handoffJson(['draft', t.id, '--to', to, '--verified', '已验证', '--open', '还没验证', '--next', '下一步', '--acceptance', '完成条件', '--as', from])
+  assert.equal(dr.code, 0, dr.out)
+  return { task: t, draft: dr.json.draft }
+}
+function deliverInvite(env, draftId, { from = 'qwen', extra = [] } = {}) {
+  const r = env.handoffJson(['deliver', draftId, ...extra, '--as', from])
+  assert.equal(r.code, 0, r.out)
+  return r.json.handoff
+}
+function invite(env, opts = {}) {
+  const { task, draft } = makeInvite(env, opts)
+  const h = deliverInvite(env, draft.id, { from: opts.from || 'qwen', extra: opts.extra || [] })
+  return { task, draft, handoff: h }
 }
 
 test('watch：默认 wake=false、显式开启、暂停/恢复、退订；不产生未读；账号限制', () => {
@@ -387,5 +411,352 @@ test('notify：投递明确失败留诊断、补查可重试；unknown 不自动
     st = env.notifyState()
     assert.equal(st.wakes.length, wakesBefore, 'unknown 打开期间不新建唤醒')
     assert.equal(env.inboxEntries().length, 1)
+  } finally { env.cleanup() }
+})
+
+test('watch：handoff 来源独立订阅、默认 wake=false；task --wake 不继承；不产生未读', () => {
+  const env = makeEnv()
+  try {
+    assert.equal(env.watchJson(['add', 'task', '--wake', '--as', 'aheng']).code, 0)
+    const h0 = env.watchJson(['add', 'handoff', '--as', 'aheng'])
+    assert.equal(h0.code, 0, h0.out)
+    assert.equal(h0.json.subscription.wake, false)
+    const list = env.watchJson(['list', '--as', 'aheng'])
+    assert.equal(list.json.count, 2)
+    const bySource = Object.fromEntries(list.json.subscriptions.map((s) => [s.source, s]))
+    assert.equal(bySource.task.wake, true)
+    assert.equal(bySource.handoff.wake, false)
+    // 独立开关：task off 不影响 handoff；handoff on 不影响 task
+    assert.equal(env.watchJson(['off', 'task', '--as', 'aheng']).json.subscription.wake, false)
+    assert.equal(env.watchJson(['on', 'handoff', '--as', 'aheng']).json.subscription.wake, true)
+    const list2 = env.watchJson(['list', '--as', 'aheng'])
+    assert.equal(list2.json.subscriptions.find((s) => s.source === 'task').wake, false)
+    assert.equal(list2.json.subscriptions.find((s) => s.source === 'handoff').wake, true)
+    assert.equal(env.watchJson(['pause', 'handoff', '--as', 'aheng']).json.subscription.paused, true)
+    assert.equal(env.watchJson(['rm', 'handoff', '--as', 'aheng']).json.removed, true)
+    assert.equal(env.watchJson(['list', '--as', 'aheng']).json.count, 1)
+    assert.equal(env.watch(['add', 'handoff', '--as', 'wechat']).code, 1)
+    assert.equal(env.watch(['add', 'handoff', '--as', 'owner']).code, 1)
+    assert.equal(env.appCount(env.status('aheng'), 'watch'), 0)
+    assert.equal(env.appCount(env.status('aheng'), 'notify'), 0)
+  } finally { env.cleanup() }
+})
+
+test('notify：handoff 邀请空闲唤醒 → list 读取即读但不代接手/不清 handoff 红点 → 不重醒 → accept 后消失', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('aheng')
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    const { handoff: h, task } = invite(env)
+    assert.ok(h && h.id)
+    const inbox = env.inboxEntries()
+    assert.equal(inbox.length, 1)
+    const entry = inbox[0]
+    assert.match(entry.id, /^notify-wake-/)
+    assert.equal(entry.room, 'owner-to-aheng')
+    assert.equal(entry.expected.account, 'aheng')
+    assert.equal(entry.expected.member.sessionId, 'session-main-aheng')
+    assert.match(entry.text, /通知唤醒/)
+    assert.match(entry.text, /有需要处理的待办/)
+    assert.match(entry.text, /notify list --as aheng/)
+    assert.equal(entry.text.includes('task blocked 有需要'), false)
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(st.wakes[0].source, 'handoff')
+    assert.deepEqual(st.wakes[0].sources, ['handoff'])
+    assert.equal(st.wakes[0].items.length, 1)
+    assert.equal(st.wakes[0].items[0].source, 'handoff')
+    assert.equal(st.wakes[0].items[0].handoffId, h.id)
+    assert.equal(st.wakes[0].items[0].taskId, task.id)
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 1)
+    // list：列出有效项、唤醒标 read；不推进 handoff 游标（红点还在）
+    const l1 = env.notifyJson(['list', '--as', 'aheng'])
+    assert.equal(l1.code, 0, l1.out)
+    assert.equal(l1.json.count, 1)
+    assert.equal(l1.json.items[0].source, 'handoff')
+    assert.equal(l1.json.items[0].handoffId, h.id)
+    assert.equal(l1.json.wake.state, 'read')
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 1, 'notify list 不清 handoff 红点')
+    assert.equal(fs.existsSync(path.join(env.data, 'handoff', 'seen.json')), false, 'notify list 不写 handoff seen')
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'read')
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(env.notifyState().wakes.length, 1)
+    // handoff list 清红点；notify 仍显示未接手的邀请
+    assert.equal(env.handoffJson(['list', '--as', 'aheng']).code, 0)
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 0)
+    assert.equal(env.notifyJson(['list', '--as', 'aheng']).json.count, 1)
+    // accept 后：notify list 0 项；不再醒；known 清理
+    const ac = env.handoffJson(['accept', h.id, '--as', 'aheng'])
+    assert.equal(ac.code, 0, ac.out)
+    assert.equal(ac.json.handoff.state, 'accepted')
+    const l2 = env.notifyJson(['list', '--as', 'aheng'])
+    assert.equal(l2.json.count, 0)
+    assert.equal(l2.json.wake, null)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(env.notifyState().wakes.length, 1)
+    const known = env.notifyState().known.aheng
+    assert.equal((known.handoff || {})[h.id], undefined, 'accepted 后清理 handoff known')
+  } finally { env.cleanup() }
+})
+
+test('notify：task --wake 不继承 handoff；handoff --wake 不继承 task', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('aheng')
+    env.setIdle('yu')
+    subscribeWake(env, 'aheng', true)
+    const inv = invite(env)
+    assert.equal(env.inboxEntries().length, 0, 'task --wake 不因 handoff 唤醒')
+    assert.equal(env.notifyState().wakes.length, 0)
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 1)
+    subscribeSourceWake(env, 'aheng', 'handoff', false)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 0, 'handoff wake=false 不唤醒')
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 1)
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].items[0].source, 'handoff')
+    assert.equal(st.wakes[0].items[0].handoffId, inv.handoff.id)
+    // 反向：yu 只订阅 handoff --wake；task blocked 不唤醒
+    subscribeSourceWake(env, 'yu', 'handoff', true)
+    const t = env.taskJson(['add', '只有任务', '--to', 'yu', '--as', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺东西', '--as', 'qwen']).code, 0)
+    assert.equal(env.notifyState().wakes.filter((w) => w.account === 'yu').length, 0, 'handoff --wake 不因 task 唤醒')
+    assert.equal(env.inboxEntries().filter((e) => e.room === 'owner-to-yu').length, 0)
+    subscribeSourceWake(env, 'yu', 'task', false)
+    env.notifyJson(['sweep', '--as', 'yu'])
+    assert.equal(env.inboxEntries().filter((e) => e.room === 'owner-to-yu').length, 0)
+    assert.equal(env.watchJson(['on', 'task', '--as', 'yu']).code, 0)
+    env.notifyJson(['sweep', '--as', 'yu'])
+    const yuWake = env.notifyState().wakes.find((w) => w.account === 'yu')
+    assert.ok(yuWake && yuWake.state === 'enqueued')
+    assert.equal(yuWake.items[0].source, 'task')
+    assert.equal(env.inboxEntries().filter((e) => e.room === 'owner-to-yu').length, 1)
+  } finally { env.cleanup() }
+})
+
+test('notify：自交接只留 handoff 红点，不唤醒也不并入已有 task 唤醒；仍可 accept', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('aheng')
+    subscribeWake(env, 'aheng', true)
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    const self = invite(env, { from: 'aheng', to: 'aheng', title: '未来的自己' })
+    assert.equal(env.inboxEntries().length, 0)
+    assert.equal(env.notifyState().wakes.length, 0)
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 1)
+    const l = env.notifyJson(['list', '--as', 'aheng'])
+    assert.equal(l.json.count, 0, '自交接不进 notify list')
+    assert.equal(l.json.wake, null)
+    // 已有 task 打开唤醒时交付自交接：不并入
+    const t = env.taskJson(['add', '阻塞任务', '--to', 'aheng', '--as', 'aheng']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺A', '--as', 'aheng']).code, 0)
+    let st = env.notifyState()
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(st.wakes.length, 1)
+    assert.deepEqual(st.wakes[0].items.map((x) => x.source + ':' + (x.taskId || x.handoffId)), ['task:' + t.id])
+    const self2 = invite(env, { from: 'aheng', to: 'aheng', title: '再来一个自己' })
+    st = env.notifyState()
+    assert.equal(env.inboxEntries().length, 1, '自交接不新增唤醒')
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].items.length, 1, '自交接不并入已有 task 唤醒')
+    assert.equal(st.wakes[0].items[0].source, 'task')
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 2)
+    const sh = env.handoffJson(['show', self.handoff.id, '--as', 'aheng'])
+    assert.equal(sh.code, 0, sh.out)
+    const ac = env.handoffJson(['accept', self.handoff.id, '--as', 'aheng'])
+    assert.equal(ac.code, 0, ac.out)
+    assert.equal(ac.json.handoff.state, 'accepted')
+    assert.equal(env.notifyState().wakes[0].items[0].taskId, t.id)
+    assert.ok(self2.handoff.id)
+  } finally { env.cleanup() }
+})
+
+test('notify：handoff 忙时邀请——空闲前撤回不醒；仍有效则空闲补查醒一次', () => {
+  const env = makeEnv()
+  try {
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    const lease = env.setBusy('aheng')
+    const inv1 = invite(env)
+    assert.equal(env.inboxEntries().length, 0, '忙时不投递')
+    assert.equal(env.notifyState().wakes.length, 0)
+    const wd = env.handoffJson(['withdraw', inv1.handoff.id, '--as', 'qwen'])
+    assert.equal(wd.code, 0, wd.out)
+    env.endWork('aheng', lease)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 0)
+    assert.equal(env.notifyState().wakes.length, 0)
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 0)
+    const lease2 = env.setBusy('aheng')
+    const inv2 = invite(env)
+    assert.equal(env.inboxEntries().length, 0)
+    env.endWork('aheng', lease2)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 1)
+    const st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].items[0].handoffId, inv2.handoff.id)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(env.notifyState().wakes.length, 1)
+  } finally { env.cleanup() }
+})
+
+test('notify：忙时快照冲突/过期不醒不列；handoff 红点与详情文案；任务删除只提示撤回', () => {
+  const env = makeEnv()
+  try {
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    // A. 快照冲突（任务改派 → seq 变化）
+    const lease = env.setBusy('aheng')
+    const t1 = env.taskJson(['add', '冲突任务', '--as', 'qwen', '--to', 'qwen']).json.task
+    const invA = invite(env, { task: t1 })
+    assert.equal(env.inboxEntries().length, 0)
+    assert.equal(env.taskJson(['assign', t1.id, 'yu', '--as', 'qwen']).code, 0)
+    env.endWork('aheng', lease)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 0, '快照冲突不唤醒')
+    assert.equal(env.notifyState().wakes.length, 0)
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 1, '冲突但 delivered/未过期/未读，红点仍在')
+    assert.equal(env.notifyJson(['list', '--as', 'aheng']).json.count, 0)
+    const shR = env.handoff(['show', invA.handoff.id, '--as', 'aheng'])
+    assert.equal(shR.code, 0, shR.out)
+    assert.match(shR.out, /任务已变化，无法接手或退回。请联系发起人撤回旧邀请，核对后按需重新发起。/)
+    assert.equal(shR.out.includes('handoff accept ' + invA.handoff.id), false, '冲突不展示 accept')
+    assert.equal(shR.out.includes('handoff return ' + invA.handoff.id), false, '冲突不展示 return')
+    assert.equal(shR.out.includes('handoff withdraw ' + invA.handoff.id), false, '接收人看不到 withdraw')
+    const shF = env.handoff(['show', invA.handoff.id, '--as', 'qwen'])
+    assert.equal(shF.code, 0, shF.out)
+    assert.match(shF.out, /任务已变化，无法接手或退回。/)
+    assert.ok(shF.out.includes('handoff withdraw ' + invA.handoff.id))
+    assert.equal(shF.out.includes('handoff accept ' + invA.handoff.id), false)
+    const lsR = env.handoff(['list', '--as', 'aheng'])
+    assert.equal(lsR.code, 0, lsR.out)
+    assert.match(lsR.out, /冲突/)
+    assert.equal(lsR.out.includes('handoff accept ' + invA.handoff.id), false, 'list 也不展示不可用命令')
+    // B. 过期：记录仍 delivered，effectiveState=expired，红点消失；不唤醒
+    const lease2 = env.setBusy('aheng')
+    const t2 = env.taskJson(['add', '过期任务', '--as', 'qwen', '--to', 'qwen']).json.task
+    const invB = invite(env, { task: t2 })
+    assert.equal(env.inboxEntries().length, 0)
+    const b = env.board()
+    b.handoffs.find((x) => x.id === invB.handoff.id).expiresAt = new Date(Date.now() - 1000).toISOString()
+    env.writeBoard(b)
+    env.endWork('aheng', lease2)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 0, '过期不唤醒')
+    const recB = env.board().handoffs.find((x) => x.id === invB.handoff.id)
+    assert.equal(recB.state, 'delivered', 'notify 不写 board 标过期')
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 0, '过期后红点自然消失')
+    assert.equal(env.notifyJson(['list', '--as', 'aheng']).json.count, 0)
+    const shB = env.handoffJson(['show', invB.handoff.id, '--as', 'aheng'])
+    assert.equal(shB.json.handoff.effectiveState, 'expired')
+    assert.equal(shB.json.handoff.conflict, undefined)
+    // C. 任务删除：只提示撤回，不提示重发
+    const lease3 = env.setBusy('aheng')
+    const t3 = env.taskJson(['add', '删除任务', '--as', 'qwen', '--to', 'qwen']).json.task
+    const invC = invite(env, { task: t3 })
+    assert.equal(env.taskJson(['rm', t3.id, '--as', 'qwen']).code, 0)
+    env.endWork('aheng', lease3)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.notifyState().wakes.length, 0)
+    assert.equal(env.appCount(env.status('aheng'), 'handoff'), 1)
+    const shC = env.handoff(['show', invC.handoff.id, '--as', 'aheng'])
+    assert.equal(shC.code, 0, shC.out)
+    assert.match(shC.out, /任务已删除，无法接手或退回。请联系发起人撤回旧邀请。/)
+    assert.equal(shC.out.includes('重新发起'), false)
+    assert.equal(shC.out.includes('handoff accept ' + invC.handoff.id), false)
+    assert.equal(shC.out.includes('handoff return ' + invC.handoff.id), false)
+    assert.equal(shC.out.includes('handoff withdraw ' + invC.handoff.id), false)
+    const shC2 = env.handoff(['show', invC.handoff.id, '--as', 'qwen'])
+    assert.ok(shC2.out.includes('handoff withdraw ' + invC.handoff.id))
+    assert.equal(shC2.out.includes('重新发起'), false)
+  } finally { env.cleanup() }
+})
+
+test('notify：已有 task 唤醒时 handoff 合并；邀请失效只留 task；全失效关闭且不再投递', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('aheng')
+    subscribeWake(env, 'aheng', true)
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    const t1 = env.taskJson(['add', '合并 task', '--as', 'qwen', '--to', 'aheng']).json.task
+    assert.equal(env.taskJson(['blocked', t1.id, '--reason', '缺M', '--as', 'qwen']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].items.length, 1)
+    const inv = invite(env)
+    st = env.notifyState()
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(st.wakes.length, 1)
+    assert.deepEqual(st.wakes[0].items.map((x) => x.source).sort(), ['handoff', 'task'])
+    assert.equal(st.wakes[0].source, 'mixed')
+    assert.deepEqual([...st.wakes[0].sources].sort(), ['handoff', 'task'])
+    assert.equal(env.handoffJson(['withdraw', inv.handoff.id, '--as', 'qwen']).code, 0)
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.deepEqual(st.wakes[0].items.map((x) => x.source), ['task'])
+    assert.equal(st.wakes[0].items[0].taskId, t1.id)
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(env.taskJson(['reopen', t1.id, '--as', 'qwen']).code, 0)
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'closed')
+    assert.equal(st.wakes[0].closeReason, 'no-valid-items')
+    assert.equal(env.inboxEntries().length, 1)
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(env.notifyState().wakes.length, 1)
+    assert.equal(env.notifyJson(['list', '--as', 'aheng']).json.count, 0)
+    // 全部失效发生在空闲前：不产生任何投递
+    env.setIdle('yu')
+    subscribeWake(env, 'yu', true)
+    subscribeSourceWake(env, 'yu', 'handoff', true)
+    const lease = env.setBusy('yu')
+    const t2 = env.taskJson(['add', '全失效 task', '--as', 'qwen', '--to', 'yu']).json.task
+    assert.equal(env.taskJson(['blocked', t2.id, '--reason', '缺N', '--as', 'qwen']).code, 0)
+    const inv2 = invite(env, { to: 'yu' })
+    assert.equal(env.inboxEntries().filter((x) => x.room === 'owner-to-yu').length, 0)
+    assert.equal(env.taskJson(['reopen', t2.id, '--as', 'qwen']).code, 0)
+    assert.equal(env.handoffJson(['withdraw', inv2.handoff.id, '--as', 'qwen']).code, 0)
+    env.endWork('yu', lease)
+    env.notifyJson(['sweep', '--as', 'yu'])
+    assert.equal(env.inboxEntries().filter((x) => x.room === 'owner-to-yu').length, 0)
+    assert.equal(env.notifyState().wakes.filter((w) => w.account === 'yu').length, 0)
+    assert.equal(env.notifyJson(['list', '--as', 'yu']).json.count, 0)
+  } finally { env.cleanup() }
+})
+
+test('notify：旧扁平 known 无损迁移到分来源结构；新阻塞 episode 仍可再醒', () => {
+  const env = makeEnv()
+  try {
+    subscribeWake(env, 'aheng', true)
+    const lease = env.setBusy('aheng')
+    const t = env.taskJson(['add', '迁移任务', '--as', 'qwen', '--to', 'aheng']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺旧', '--as', 'qwen']).code, 0)
+    assert.equal(env.inboxEntries().length, 0)
+    env.endWork('aheng', lease)
+    const st = env.notifyState()
+    env.writeNotifyState({ ...st, known: { aheng: { [t.id]: 1 } } })
+    env.notifyJson(['sweep', '--as', 'aheng'])
+    const st2 = env.notifyState()
+    assert.equal(env.inboxEntries().length, 0, '迁移后旧 known 生效，不误醒')
+    assert.equal(st2.known.aheng.task[t.id], 1)
+    assert.deepEqual(st2.known.aheng.handoff || {}, {})
+    assert.equal(st2.wakes.length, 0)
+    assert.equal(env.notifyJson(['list', '--as', 'aheng']).json.count, 1)
+    assert.equal(env.taskJson(['reopen', t.id, '--as', 'qwen']).code, 0)
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '新 episode', '--as', 'qwen']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(env.notifyState().wakes.length, 1)
   } finally { env.cleanup() }
 })
