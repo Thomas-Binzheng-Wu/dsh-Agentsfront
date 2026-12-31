@@ -1,6 +1,8 @@
 # Changelog
 
-## 未发布 — watch/notify 第二轮（handoff 邀请）
+## v0.3.1 — 2026-12-31
+
+### watch/notify 第二轮：handoff 邀请
 
 - 范围（白龙 2026-12-31 建议 + 主人拍板）：来源新增 `handoff` 邀请，沿用现有 DSH 主会话接收端；不扩 transport，鱼的专用会话暂不接入。
 - watch：新增来源 `handoff`（`add handoff [--wake]` / `on|off` / `pause|resume` / `rm`）；**按来源独立订阅，默认 `wake=false`**，已有 `task --wake` 不继承到 handoff（反之亦然）；不产生未读。
@@ -13,8 +15,6 @@
 - 测试：`test/watch-notify.test.mjs` 7→15 项（新增 handoff 独立订阅、邀请唤醒/list 不清红点/accept 收尾、task/handoff 订阅互不继承、自交接不唤醒不并入、忙时撤回不醒/有效补醒、快照冲突与过期不醒+详情文案+删除只撤回、合并唤醒失效与全失效不投递、旧 known 扁平迁移）；全量 **78/78**。
 - 运行注意：`memo clock` 是常驻进程，更新 notify/watch 代码后须 `memo clock stop` 再 `start` 才会加载新代码（写后立即评估走 CLI 新代码，但 clock 补查仍旧代码直到重启；本轮真机 E2E 因此先等了 9 分钟，重启后立刻补发）。
 - 真机 E2E：阿衡开启 `watch handoff --wake`，阿勘送达 `h-mybmu2ky-5ec4`（任务 `t-mybmscbj-7e97`）；忙时暂缓，clock 重启后 22:11:34 领取 `wake-3-1c3f` 入队（回执 ok），`notify list` 显示 handoff 项且 handoff 红点仍在 → `handoff accept` → `task done`（history `add → handoff-accepted → done`）；之后无打开唤醒、无 notify/watch 未读。自交接真机 `h-mybn7hno-743f` 只留红点、不唤醒不列 `notify list`，撤回+删任务后清理。
-- 版本号/tag 未动（待主人定 v0.3.1 或后续版本）。
-
 ## v0.3.0 — 2026-12-31
 
 ### 第二步首轮：watch + notify
