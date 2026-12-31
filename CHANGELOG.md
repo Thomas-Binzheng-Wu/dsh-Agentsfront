@@ -1,6 +1,8 @@
 # Changelog
 
-## 未发布 — watch/notify 第四轮：Qwen / Antigravity 接收端 + 失败分类与手动重试
+## v0.3.3 — 2027-01-01
+
+### watch/notify 第四轮：Qwen / Antigravity 接收端 + 失败分类与手动重试
 
 - 范围（主人 2026-12-31「都接吧」）：`notify` 目标扩到 **Qwen（千问）/ Antigravity（基米）** 桥；接收端覆盖 DSH 主会话（阿衡/阿勘）+ Codex 线程（白龙）+ Qwen（千问）+ Antigravity（基米）；不改 dsh-collab / 游戏连接器；订阅仍按来源独立、默认 `wake=false`（千问/基米已显式开 task+handoff）。
 - 忙闲：qwen/antigravity 的桥同步等待 CLI 跑完整回合，work-state 的 `bridge:qwen|antigravity:<target>` 代表整回合；qwen `agentCooldownMs=60s`、基米 `0`；冷却按 `owner-to-<账号>` 最近 `ok:true` 回执判断；codex 仍走 rollout。
@@ -11,7 +13,7 @@
 - 测试：`watch-notify` 18→22 项（Qwen/Antigravity 接收端与冷却；reply 失败不算未投递；欠费多轮 sweep 零启动 + retry 权限/暂停/成功；连续四次入队后失败 retryCount 保留；退避 jitter）；全量 **85/85**。
 - 真机：基米 `wake-7-b5d7` 15:28:42 生成 → 15:29:01 `notify list` 标 read；千问百炼欠费（API Error 400 Access denied / good standing）时订阅暂停、清理试点、零自动重试，充值后恢复订阅，`wake-8-53e7`（task+handoff 合并）15:40:03 标 read；两账号试点任务/交接单已清理，无打开唤醒。
 - 真忙时复验：千问/基米 work-state 均 working 时标 blocked（`t-mybqfupk-ed08` / `t-mybqfuy3-9f63`）→ 不建 wake、`targetIdleFor=busy`；回合结束后基米 15:42:48 补 `wake-9-37eb`（15:42:58 read），千问等 60s 冷却后 15:43:48 补 `wake-a-1122`（15:43:56 read）；两桥回执「已回答但回复送达失败」按已送达处理、未重发；任务已 done。只读核对 dsh-collab 两桥都是 `startBridge → await run…Turn → finally endBridge`（异常/超时也收尾）。
-- 运行注意：改 notify 代码后仍须重启 `memo clock`（当前 pid 37744）。版本号/tag 未动。
+- 运行注意：改 notify 代码后仍须重启 `memo clock`（当前 pid 37744）。
 
 ## v0.3.2 — 2026-12-31
 

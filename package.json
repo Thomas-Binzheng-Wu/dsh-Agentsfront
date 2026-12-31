@@ -1,6 +1,6 @@
 {
   "name": "dsh-agentsfront",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "给 Agent 用的本地个人终端：账号 / 未读 / 私聊 / 备忘录 / 相机 / 文件中转站 / 环境自检 / 任务板 / 共享知识 / 项目 / 交接 / 订阅通知",
   "author": "Thomas-Binzheng-Wu",
   "license": "MIT",
