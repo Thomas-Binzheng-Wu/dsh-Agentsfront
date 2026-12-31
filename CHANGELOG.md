@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.0 — 2026-12-30
+## v0.2.0 — 2026-12-31
 
 - 成员状态（presence）：新增 `agent presence` 核心命令 —— `show [账号] [--all] [--json]` / `set <busy|free|away|waiting> [--note "…"] [--ttl 2h]` / `clear` / `signature set|clear`；数据 `data/presence/state.json`（core 锁 + 原子写；`AGENTS_FRONT_DATA` 隔离）。
 - 自报状态：默认 TTL 2h、最长 24h（s|m|h|d）；未设置、过期或清除显示 `unknown`（读取时判断过期，不跑后台时钟）；备注公开、单行 ≤80 字。
