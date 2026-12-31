@@ -16,15 +16,16 @@ function makeEnv() {
   fs.mkdirSync(tmpBase, { recursive: true })
   const root = fs.mkdtempSync(path.join(tmpBase, 'agentsfront-notify-'))
   const data = path.join(root, 'data')
-  const ws = { aheng: path.join(root, 'ws-aheng'), qwen: path.join(root, 'ws-qwen'), yu: path.join(root, 'ws-yu'), wechat: path.join(root, 'ws-wechat'), bailong: path.join(root, 'ws-bailong') }
+  const ws = { aheng: path.join(root, 'ws-aheng'), qwen: path.join(root, 'ws-qwen'), yu: path.join(root, 'ws-yu'), wechat: path.join(root, 'ws-wechat'), bailong: path.join(root, 'ws-bailong'), gemini: path.join(root, 'ws-gemini') }
   fs.mkdirSync(data, { recursive: true })
   for (const p of Object.values(ws)) fs.mkdirSync(p, { recursive: true })
   const accounts = [
     { id: 'owner', nickname: '主人', kind: 'owner' },
     { id: 'aheng', nickname: '阿衡', workspace: ws.aheng, sessionId: 'session-main-aheng', transport: { kind: 'dsh' } },
-    { id: 'qwen', nickname: '千问', workspace: ws.qwen, sessionId: 'session-main-qwen', transport: { kind: 'dsh' } },
+    { id: 'qwen', nickname: '千问', workspace: ws.qwen, transport: { kind: 'qwen', target: 'primary' } },
     { id: 'yu', nickname: '蓝色大肥鱼', aliases: ['鱼'], workspace: ws.yu, sessionId: 'session-main-yu', transport: { kind: 'dsh' } },
     { id: 'bailong', nickname: '白龙', workspace: ws.bailong, transport: { kind: 'codex', target: 'primary', thread: BAILONG_THREAD } },
+    { id: 'gemini', nickname: '基米', workspace: ws.gemini, transport: { kind: 'antigravity', target: 'primary' } },
     { id: 'wechat', nickname: '微信机器人', kind: 'bridge', workspace: ws.wechat },
   ]
   fs.writeFileSync(path.join(data, 'accounts.json'), JSON.stringify({ version: 1, accounts }, null, 2))
@@ -32,6 +33,8 @@ function makeEnv() {
   fs.mkdirSync(collab, { recursive: true })
   fs.writeFileSync(path.join(collab, 'rooms.json'), JSON.stringify({ version: 1, rooms: [{ id: 'default', name: '群聊', members: [] }] }, null, 2))
   fs.writeFileSync(path.join(collab, 'codex.json'), JSON.stringify({ enabled: true, targets: { primary: { threadId: BAILONG_THREAD } } }, null, 2))
+  fs.writeFileSync(path.join(collab, 'qwen.json'), JSON.stringify({ enabled: true, allowAgents: true, agentCooldownMs: 60000, targets: { primary: { sessionId: 'qwen-session-1' } } }, null, 2))
+  fs.writeFileSync(path.join(collab, 'antigravity.json'), JSON.stringify({ enabled: true, allowAgents: true, agentCooldownMs: 0, targets: { primary: { sessionId: 'agy-session-1' } } }, null, 2))
   const codexHome = path.join(root, 'codex-home')
   fs.mkdirSync(path.join(codexHome, 'sessions'), { recursive: true })
   const env = { ...process.env, AGENTS_FRONT_DATA: data, NO_COLOR: '1', CODEX_HOME: codexHome }
@@ -375,6 +378,8 @@ test('notify：投递明确失败留诊断、补查可重试；unknown 不自动
     let st = env.notifyState()
     assert.equal(st.wakes.length, 1)
     assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'transient')
+    assert.ok(st.wakes[0].nextAttemptAt)
     assert.match(st.wakes[0].error, /房间表|group|rooms/i)
     assert.equal(env.inboxEntries().length, 0)
     // 仍失败时补查：保持 failed，不写 inbox
@@ -384,6 +389,7 @@ test('notify：投递明确失败留诊断、补查可重试；unknown 不自动
     assert.equal(env.inboxEntries().length, 0)
     // 恢复房间表 → 补查重试成功（明确未入队才重试）
     fs.writeFileSync(roomsPath, roomsBackup)
+    { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
     const sw2 = env.notifyJson(['sweep', '--as', 'aheng'])
     assert.equal(sw2.code, 0, sw2.out)
     assert.equal(env.notifyState().wakes[0].state, 'enqueued')
@@ -866,8 +872,15 @@ test('notify：Codex 入队后 dispatch-failed（明确未投递）→ 补查转
     env.notifyJson(['sweep', '--as', 'bailong'])
     let st = env.notifyState()
     assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'rate_limit')
+    assert.ok(st.wakes[0].nextAttemptAt, '限流按 Retry-After 暂缓')
+    assert.equal(env.inboxEntries().length, 1)
+    { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
+    env.notifyJson(['sweep', '--as', 'bailong'])
+    st = env.notifyState()
     assert.equal(st.wakes[0].state, 'enqueued')
-    assert.equal(env.inboxEntries().length, 2, '明确未投递后重试追加 inbox')
+    assert.equal(env.inboxEntries().length, 2, '冷却到期后重试追加 inbox')
     assert.match(st.wakes[0].history.map((h) => h.action).join(','), /failed/)
     env.notifyJson(['sweep', '--as', 'bailong'])
     assert.equal(env.inboxEntries().length, 2)
@@ -876,5 +889,186 @@ test('notify：Codex 入队后 dispatch-failed（明确未投递）→ 补查转
     env.notifyJson(['sweep', '--as', 'bailong'])
     assert.equal(env.notifyState().wakes[0].state, 'enqueued')
     assert.equal(env.inboxEntries().length, 2)
+  } finally { env.cleanup() }
+})
+
+test('notify：Qwen 接收端（千问）—— task/handoff 经 owner-to-qwen；冷却暂缓；未投递回执重试', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '千问任务', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    let inbox = env.inboxEntries()
+    assert.equal(inbox.length, 1)
+    const entry = inbox[0]
+    assert.equal(entry.room, 'owner-to-qwen')
+    assert.equal(entry.expected.account, 'qwen')
+    assert.equal(entry.expected.member.kind, 'qwen')
+    assert.equal(entry.expected.member.target, 'primary')
+    assert.match(entry.text, /notify list --as qwen/)
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].target.kind, 'qwen')
+    assert.equal(st.wakes[0].target.target, 'primary')
+    assert.equal(st.wakes[0].target.room, 'owner-to-qwen')
+    // 回答的回复送不回发送方（Agents 前端不是账号）：回执 ok:false 但消息已送达，不重发
+    const receiptsEarly = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receiptsEarly, JSON.stringify({ id: st.wakes[0].entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] 千问已回答，但回复送达失败：找不到账号 "Agents 前端"' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.notifyState().wakes[0].state, 'enqueued')
+    assert.equal(env.inboxEntries().length, 1, '已回答但回复送不回不算未投递，不重发')
+    const l = env.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(l.code, 0, l.out)
+    assert.equal(l.json.wake.state, 'read')
+    assert.equal(l.json.count, 1)
+    // handoff 来源 + qwen 冷却（agentCooldownMs 60s）内暂缓
+    subscribeSourceWake(env, 'qwen', 'handoff', true)
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: 'dm-test', at: new Date().toISOString(), room: 'owner-to-qwen', ok: true, recipients: 1 }) + '\n')
+    const inv = invite(env, { from: 'aheng', to: 'qwen' })
+    assert.equal(env.inboxEntries().length, 1, 'Qwen 冷却期内暂缓')
+    assert.equal(env.notifyState().wakes.length, 1)
+    fs.writeFileSync(receipts, JSON.stringify({ id: 'dm-old', at: new Date(Date.now() - 120000).toISOString(), room: 'owner-to-qwen', ok: true, recipients: 1 }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    inbox = env.inboxEntries()
+    assert.equal(inbox.length, 2)
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 2)
+    assert.equal(st.wakes[1].target.kind, 'qwen')
+    assert.ok(st.wakes[1].items.some((it) => it.handoffId === inv.handoff.id))
+    // 明确未投递回执：failed → 补查重试
+    const w2 = st.wakes[1]
+    fs.appendFileSync(receipts, JSON.stringify({ id: w2.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] 限流：刚叫过千问，59 秒后再试' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    assert.equal(st.wakes[1].state, 'failed')
+    assert.equal(st.wakes[1].failureKind, 'rate_limit')
+    assert.ok(st.wakes[1].nextAttemptAt)
+    assert.equal(env.inboxEntries().length, 2)
+    { const cur = env.notifyState(); cur.wakes[1].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.inboxEntries().length, 3, 'Qwen 未投递重试追加 inbox')
+    assert.equal(env.notifyState().wakes[1].state, 'enqueued')
+    assert.match(env.notifyState().wakes[1].history.map((h) => h.action).join(','), /failed/)
+  } finally { env.cleanup() }
+})
+
+test('notify：Antigravity 接收端（基米）—— task/handoff 经 owner-to-gemini；cooldown=0 不暂缓', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('gemini')
+    subscribeWake(env, 'gemini', true)
+    const t = env.taskJson(['add', '基米任务', '--as', 'aheng', '--to', 'gemini']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺G', '--as', 'aheng']).code, 0)
+    let inbox = env.inboxEntries()
+    assert.equal(inbox.length, 1)
+    const entry = inbox[0]
+    assert.equal(entry.room, 'owner-to-gemini')
+    assert.equal(entry.expected.account, 'gemini')
+    assert.equal(entry.expected.member.kind, 'antigravity')
+    assert.equal(entry.expected.member.target, 'primary')
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].target.kind, 'antigravity')
+    assert.equal(st.wakes[0].target.room, 'owner-to-gemini')
+    const l = env.notifyJson(['list', '--as', 'gemini'])
+    assert.equal(l.code, 0, l.out)
+    assert.equal(l.json.wake.state, 'read')
+    // 最近 ok:true 回执在 antigravity agentCooldownMs=0 时不造成冷却
+    subscribeSourceWake(env, 'gemini', 'handoff', true)
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: 'dm-test', at: new Date().toISOString(), room: 'owner-to-gemini', ok: true, recipients: 1 }) + '\n')
+    const inv = invite(env, { from: 'aheng', to: 'gemini' })
+    inbox = env.inboxEntries()
+    assert.equal(inbox.length, 2, 'antigravity cooldown=0 不暂缓')
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 2)
+    assert.equal(st.wakes[1].target.kind, 'antigravity')
+    assert.ok(st.wakes[1].items.some((it) => it.handoffId === inv.handoff.id))
+  } finally { env.cleanup() }
+})
+
+test('notify：欠费/API 400 → failed(manual)，多轮 sweep 不重试；notify retry 权限/暂停/成功', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', 'API失败', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    const w = env.notifyState().wakes[0]
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：API Error: 400 Access denied, please make sure your account is in good standing' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    let st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'manual')
+    assert.equal(st.wakes[0].failureCategory, 'arrearage')
+    assert.equal(st.wakes[0].nextAttemptAt, null)
+    assert.equal(st.wakes[0].retryCount || 0, 0)
+    assert.equal(env.inboxEntries().length, 1, '欠费不自动重试')
+    for (let i = 0; i < 4; i++) env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.inboxEntries().length, 1, '欠费多轮 sweep 仍零次启动')
+    assert.equal(env.notifyState().wakes[0].state, 'failed')
+    // 权限：其他成员不能手动重试；暂停订阅时不暗中恢复
+    const rid = st.wakes[0].id
+    assert.equal(env.notify(['retry', rid, '--as', 'yu']).code, 1)
+    assert.equal(env.watchJson(['pause', 'task', '--as', 'qwen']).code, 0)
+    const pr = env.notify(['retry', rid, '--as', 'qwen'])
+    assert.equal(pr.code, 1)
+    assert.match(pr.out, /订阅|暂停/)
+    assert.equal(env.watchJson(['list', '--as', 'qwen']).json.subscriptions.find((s) => s.source === 'task').paused, true)
+    // 恢复订阅后本人 retry → 入队
+    assert.equal(env.watchJson(['resume', 'task', '--as', 'qwen']).code, 0)
+    const rr = env.notifyJson(['retry', rid, '--as', 'qwen'])
+    assert.equal(rr.code, 0, rr.out)
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(env.inboxEntries().length, 2, '手动重试入队')
+    assert.equal(st.wakes[0].failureKind, null)
+  } finally { env.cleanup() }
+})
+
+test('notify：明确未投递的临时故障退避 60s/5m/15m/30m+jitter，入队不重置计数，4 次后 manual', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '临时故障', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    const w = env.notifyState().wakes[0]
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    const writeFail = () => fs.appendFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：请求超时' }) + '\n')
+    let inbox = 1
+    for (let n = 1; n <= 5; n++) {
+      writeFail()
+      env.notifyJson(['sweep', '--as', 'qwen'])
+      let st = env.notifyState()
+      assert.equal(st.wakes[0].state, 'failed')
+      assert.equal(st.wakes[0].retryCount, n, 'retryCount 跨尝试累计')
+      if (n <= 4) {
+        assert.equal(st.wakes[0].failureKind, 'transient')
+        assert.ok(st.wakes[0].nextAttemptAt)
+        if (n === 1) {
+          const delta = Date.parse(st.wakes[0].nextAttemptAt) - Date.now()
+          assert.ok(delta > 50 * 1000 && delta <= 66 * 1000, '第一次退避约 60s（±10% 抖动）: ' + delta)
+        }
+        assert.equal(env.inboxEntries().length, inbox, '未到期不重试')
+        { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
+        env.notifyJson(['sweep', '--as', 'qwen'])
+        st = env.notifyState()
+        assert.equal(st.wakes[0].state, 'enqueued')
+        assert.equal(st.wakes[0].retryCount, n, '入队成功不清计数')
+        inbox += 1
+        assert.equal(env.inboxEntries().length, inbox)
+      } else {
+        assert.equal(st.wakes[0].failureKind, 'manual')
+        assert.equal(st.wakes[0].nextAttemptAt, null)
+      }
+    }
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.inboxEntries().length, inbox, 'manual 后不再自动重试')
   } finally { env.cleanup() }
 })

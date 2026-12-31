@@ -1,5 +1,18 @@
 # Changelog
 
+## 未发布 — watch/notify 第四轮：Qwen / Antigravity 接收端 + 失败分类与手动重试
+
+- 范围（主人 2026-12-31「都接吧」）：`notify` 目标扩到 **Qwen（千问）/ Antigravity（基米）** 桥；接收端覆盖 DSH 主会话（阿衡/阿勘）+ Codex 线程（白龙）+ Qwen（千问）+ Antigravity（基米）；不改 dsh-collab / 游戏连接器；订阅仍按来源独立、默认 `wake=false`（千问/基米已显式开 task+handoff）。
+- 忙闲：qwen/antigravity 的桥同步等待 CLI 跑完整回合，work-state 的 `bridge:qwen|antigravity:<target>` 代表整回合；qwen `agentCooldownMs=60s`、基米 `0`；冷却按 `owner-to-<账号>` 最近 `ok:true` 回执判断；codex 仍走 rollout。
+- 失败分类（白龙 2026-12-31 口径）：只对**明确未投递**（桥回执 `dispatch-failed` 且错误含「未投递」，或本地确定未入队）分流：`限流` → `rate_limit`（按 Retry-After/剩余冷却）；欠费（Arrearage/good standing）、鉴权/权限、参数、硬额度、未知错误 → `manual`；明确未投递的临时故障（超时/暂时/房间表读不了等）→ `transient`（60s/5m/15m/30m + 抖动退避，四次后转 manual）。`held`、结果未知（`状态未知`）、回复送达失败都不算未投递；`manual` 在入队前显式跳过自动重试。
+- `retryCount` **跨尝试保留**：入队成功不清，只在 `ok:true` 回执或 `notify list` 已读时清零；本地 `deliver` 抛错带 `notDelivered`：确定未入队才分类，不确定 → `unknown` 不重试。
+- 新增 `notify retry <wakeId> [--json]`：仅接收账号本人或主人、只对 `failed` 唤醒；`notify.lock` 内重查订阅（不恢复暂停）、有效项、忙闲、冷却；成功→入队，失败按分类落盘。
+- 回复转发失败：qwen/antigravity 桥会把接收者回答回送给发送方「Agents 前端」（不是账号），回执 `ok:false` 但消息已送达并已回答；notify 将其视为已送达，不当未投递重发。
+- 测试：`watch-notify` 18→22 项（Qwen/Antigravity 接收端与冷却；reply 失败不算未投递；欠费多轮 sweep 零启动 + retry 权限/暂停/成功；连续四次入队后失败 retryCount 保留；退避 jitter）；全量 **85/85**。
+- 真机：基米 `wake-7-b5d7` 15:28:42 生成 → 15:29:01 `notify list` 标 read；千问百炼欠费（API Error 400 Access denied / good standing）时订阅暂停、清理试点、零自动重试，充值后恢复订阅，`wake-8-53e7`（task+handoff 合并）15:40:03 标 read；两账号试点任务/交接单已清理，无打开唤醒。
+- 真忙时复验：千问/基米 work-state 均 working 时标 blocked（`t-mybqfupk-ed08` / `t-mybqfuy3-9f63`）→ 不建 wake、`targetIdleFor=busy`；回合结束后基米 15:42:48 补 `wake-9-37eb`（15:42:58 read），千问等 60s 冷却后 15:43:48 补 `wake-a-1122`（15:43:56 read）；两桥回执「已回答但回复送达失败」按已送达处理、未重发；任务已 done。只读核对 dsh-collab 两桥都是 `startBridge → await run…Turn → finally endBridge`（异常/超时也收尾）。
+- 运行注意：改 notify 代码后仍须重启 `memo clock`（当前 pid 37744）。版本号/tag 未动。
+
 ## v0.3.2 — 2026-12-31
 
 ### watch/notify 第三轮：Codex 接收端（白龙）

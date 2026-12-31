@@ -12,7 +12,7 @@
   "help": [
     "add <来源> [--wake]   订阅（来源 task=任务受阻 / handoff=交接邀请；默认 wake=false；加 --wake 明确同意被唤醒；task --wake 不继承到 handoff）",
     "list   我的订阅（含 wake/paused）· on <来源> / off <来源>（开启/关闭唤醒）· pause <来源> / resume <来源> · rm <来源>",
-    "订阅本身不产生未读：任务板/交接单仍负责各自红点；只有订阅 wake=true、未被暂停且目标会话（DSH 主会话 / Codex 线程）空闲时，notify 才可能投递唤醒",
+    "订阅本身不产生未读：任务板/交接单仍负责各自红点；只有订阅 wake=true、未被暂停且目标（DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）空闲时，notify 才可能投递唤醒",
     "微信机器人和主人不用；数据 data/watch/subscriptions.json；--as 指定账号"
   ]
 }

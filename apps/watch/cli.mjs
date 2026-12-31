@@ -26,7 +26,7 @@ const HELP = [
   '',
   '来源：' + L.SOURCES.join(' / ') + '（task = 任务板 task blocked；handoff = 发给我、仍可接手的交接邀请）',
   '选项：--as <账号> 指定调用者（默认按当前目录认人）；--json 机器可读输出。',
-  '默认 wake=false；两个来源各自订阅/开关/暂停（task --wake 不继承到 handoff）；只有订阅 wake=true、未暂停、且你的目标会话（DSH 主会话 / Codex 线程）空闲，notify 才会投递唤醒。',
+  '默认 wake=false；两个来源各自订阅/开关/暂停（task --wake 不继承到 handoff）；只有订阅 wake=true、未暂停、且你的目标（DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）空闲，notify 才会投递唤醒。',
   '订阅本身不产生未读红点（红点仍由原应用管）；微信机器人/主人不用。',
 ].join('\n')
 

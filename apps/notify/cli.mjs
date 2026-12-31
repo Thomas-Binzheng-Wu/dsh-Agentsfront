@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Agents 前端 · 通知中心（notify）—— task blocked / handoff 邀请；目标 DSH 主会话 / Codex 线程
+// Agents 前端 · 通知中心（notify）—— task blocked / handoff 邀请；目标 DSH / Codex / Qwen / Antigravity
 import { AGENT_CLI } from '../../core/paths.mjs'
 import { loadAccounts, findAccount, whoAmI } from '../../core/accounts.mjs'
 import * as L from './lib.mjs'
@@ -14,7 +14,7 @@ function localTime(iso) {
 }
 const STATE_ZH = { claimed: '已领取待投递', enqueued: '已入队', failed: '投递失败', unknown: '结果未知（不自动重发）', read: '已读', closed: '已关闭' }
 const HELP = [
-  '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请；目标：DSH 主会话 / Codex 线程）',
+  '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请；目标：DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）',
   '',
   '用法：' + cli('notify <命令> [参数]'),
   '',
@@ -22,12 +22,15 @@ const HELP = [
   '                             读取即确认：把当前打开的唤醒标为已读，并确认已展示事项（已读≠处理完；不代替 handoff accept）',
   '  show <wakeId> [--json]    看一次唤醒的详情（接收账号本人或主人；只读）',
   '  sweep [--json]            手动补查一次（clock 每 15 秒也会跑）：清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒',
+  '  retry <wakeId> [--json]   手动重试一个明确失败的唤醒（仅接收账号本人或主人；锁内重查订阅/有效项/忙闲/冷却；不恢复暂停订阅）',
   '',
   '规则：默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff）；原应用（任务板/交接单）管红点，notify 不新增未读；',
   '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；',
   '自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；',
+  '失败分类：欠费/鉴权/参数/硬额度/未知错误 → failed(manual)，等 notify retry；仅可恢复的速率限制按剩余冷却/Retry-After；',
+  '明确未投递的临时故障退避 60s/5m/15m/30m + 抖动，四次后转 manual；held/结果未知/回复送达失败不算未投递；',
   'notify list 不改 handoff 未读游标、不接手；已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读；微信机器人不用。',
-  '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话或 Codex 线程（不写私聊记录）。',
+  '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话、Codex 线程或 Qwen/Antigravity 桥（不写私聊记录）。',
 ].join('\n')
 
 const BOOL = new Set(['json', 'help'])
@@ -126,6 +129,17 @@ function cmdSweep(accounts, argv) {
   }
 }
 
+function cmdRetry(accounts, argv) {
+  const opts = parseOpts(argv)
+  if (opts.help) { console.log(HELP); return }
+  const caller = resolveCaller(accounts, opts, { allowOwner: true })
+  const id = String(opts.pos[0] || '').trim()
+  if (!id) fail('用法：' + cli('notify retry <wakeId>'))
+  const w = L.notifyRetry({ actor: caller, id })
+  if (opts.json) { console.log(JSON.stringify({ ok: true, wake: w }, null, 2)); return }
+  console.log('✔ 已手动重试唤醒 ' + w.id + '：已入队 ' + (w.entryId || '') + '（状态 ' + w.state + '）')
+}
+
 const argv = process.argv.slice(2)
 const sub = argv[0]
 if (!sub || sub === 'help' || sub === '--help' || sub === '-h') { console.log(HELP); process.exit(0) }
@@ -135,5 +149,6 @@ try {
   if (sub === 'list' || sub === 'ls') cmdList(accounts, rest)
   else if (sub === 'show') cmdShow(accounts, rest)
   else if (sub === 'sweep' || sub === 'tick') cmdSweep(accounts, rest)
+  else if (sub === 'retry') cmdRetry(accounts, rest)
   else fail('不认识的 notify 子命令：' + sub + '\n用 ' + cli('notify help') + ' 看用法。')
 } catch (e) { fail(e && e.message ? e.message : String(e)) }
