@@ -1,6 +1,8 @@
 # Changelog
 
-## 未发布 — v0.3.0 第二步首轮（watch + notify）
+## v0.3.0 — 2026-12-31
+
+### 第二步首轮：watch + notify
 
 - 新增 app `watch`（事件订阅偏好）：`add <来源> [--wake]` / `list` / `on|off` / `pause|resume` / `rm`；数据 `data/watch/subscriptions.json`（`watch.lock`）。首轮只支持来源 `task`（任务阻塞）；**默认 `wake=false`**，显式 `--wake`/`watch on task` 才同意唤醒；不产生未读。
 - 新增 app `notify`（通知中心首轮）：`list` / `show <wakeId>` / `sweep`；数据 `data/notify/state.json`，锁 `data/notify/notify.lock`。`notify list` 拉取当前有效 `task blocked` 待办（账号是任务创建者或负责人且已订阅 `task`），**读取即确认**：把打开唤醒标 `read`、把已展示阻塞的 episode 记入 `known`；已读不代表阻塞解除。`notify show` 只读（本人或主人）；`notify sweep` 手动补查。
@@ -11,7 +13,7 @@
 - 边界：首轮只接 `task blocked` + 一条 DSH 主会话路径；不改 dsh-collab、桥、游戏连接器；`serve`/`status` 保持只读，`watch`/`notify` 不注册 `unread`；游戏日志只作回放样本。
 - 测试：新增 `test/watch-notify.test.mjs` 7 项（watch 默认/开关/暂停/退订/不产生未读；空闲 blocked 立即唤醒→list 读取即读→重复不重醒→解除后再阻塞可再醒；白龙五组策略场景：①空闲三批进度后同阻塞重复只醒一次 ②忙时阻塞空闲前解除不醒/仍有效则补查醒一次 ③解除一项只报剩余一项 ⑤两项有效合并一次唤醒且两项可见；默认 wake=false→on 后补查；pause/resume；投递明确失败留诊断+补查重试、unknown 不自动重发）；全量 **70/70**（63 + 7）。
 
-## 未发布 — v0.3.0 第一步（project + handoff）
+### 第一步：project + handoff
 
 - 新增 app `project`（项目空间）：`create/add-member/remove-member/add-task/remove-task/add-ref/remove-ref/list/show/rm`；数据 `data/project/{projects.json,seen.json,project.lock}`。成员/主人可见、创建者/主人可改；只存 task/kb/drop 原始 ID 引用，不复制内容、不扩大原权限；`project` 未读=成员可见的项目自身更新（`list` 清零、`show` 不清）。
 - 新增 app `handoff`（交接单）：`draft/drafts/rm-draft/deliver/list/show/accept/return/withdraw`；草稿 `data/handoff/drafts.json`、未读游标 `data/handoff/seen.json`；已送达记录写入 `data/task/board.json` 的 `handoffs`（独立 `handoffSeq`），旧板缺字段读取时无损补默认值。
@@ -20,7 +22,7 @@
 - 未读与只读：`handoff` 红点=发给我的 `delivered`（未过期）且 `seq` 大于游标；无筛选 `handoff list` 锁内推进到 `max(旧值, 本次快照 handoffSeq)`（读 100 后新到 101 仍未读），带 `--state` 不推进全局游标，`show` 不清；`project` 红点独立计项目自身更新，不重复计任务或交接事件；`serve`/`status` 仍只读，不叫醒。
 - 白龙复审补注（2026-12-31，已并入）：`deliver` 幂等分支先核验 `actor === 记录.from`（草稿已删后的重复请求也只给原发起人查结果），送达拒绝缺失/无效 `task.seq`；过期（accept/return/withdraw）先落盘 `expired` 再提交返回，**CLI 在提交成功后报错退出**（不在保存前 throw 丢写）；不嵌套锁、不二次 save，清残稿只在 board 替换成功后；`project show`（文本与 `--json`）的待交接摘要只给 from/to/owner，`project list --json` / `handoff list/show --json` 的引用按来源权限过滤——drop 用自身 `canSee`、task 查存在、kb 公开、未知 app 隐藏，**无权限的 drop 引用连 ID 都隐藏**（只计隐藏数量）；公开 `task.history` 的接手记录只记 `handoff-accepted` 与接手人，不带交接单号/正文。
 - 测试：新增 `test/project.test.mjs` 3 项、`test/handoff.test.mjs` 8 项（基本流/未读/快照、字段与权限校验、TTL/refs、拒绝 done、自交接、退回/撤回/过期/冲突、projectId 成员校验含 owner、并发接手只成功一次、幂等送达与未授权重试、旧 board 兼容、坏数据、移除成员与接手并发锁序、引用权限隐藏；接手后 `board.seq` 只 +1 且 `task.seq === board.seq`、过期后重读仍 expired、deliver 缺 seq 拒绝）；全量 **63/63**（原 52 + 11）。
-- 范围：v0.3.0 第一步；`watch` / 通知中心（第二步）未实现；不改 `serve`、dsh-collab、桥和游戏连接器。
+- 范围：v0.3.0 第一步（project + handoff）；不改 `serve`、dsh-collab、桥和游戏连接器。
 
 ## v0.2.0 — 2026-12-31
 

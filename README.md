@@ -39,7 +39,7 @@
 - 幂等与可见性：`deliver` 命中已送达记录时先核验调用者是否原发起人，再清残留草稿/返回结果（草稿已删后的重复请求也只给原发起人）；送达拒绝缺失或无效 `task.seq`；过期落盘成功后才由 CLI 报错退出。`project show`/`handoff show`/`list --json` 的待交接摘要只给 from/to/owner；**引用按来源权限过滤**（drop 用 `canSee`、task 查存在、kb 公开、未知隐藏），无权查看的引用连 ID 都不显示（JSON 只带可见引用 + 隐藏数量）；公开 `task.history` 的接手记录不带交接单号与正文。
 - 未读：红点归原应用——`handoff` 红点=发给我的 `delivered` 且未过期、`seq` 大于游标的邀请；无筛选 `handoff list` 在锁内把游标推到 `max(旧值, 本次快照 handoffSeq)`，带 `--state` 不推进，`show` 不清；接手/退回不改红点归属规则（终态不再计入）。`project` 红点=我是成员且 `project.seq` 大于游标的项目（`project list` 清零）。`status` 汇总各 app，不重复计数；`serve` 只读。
 - 数据：草稿 `data/handoff/drafts.json`、未读游标 `data/handoff/seen.json`；已送达记录 `data/task/board.json` 的 `handoffs`（`handoffSeq` 独立计数，旧板缺字段时无损补默认值）。
-- 范围：这是 v0.3.0 第一步；`watch` / 通知合并（第二步）尚未实现。
+- 范围：v0.3.0 第一步（project + handoff）；第二步 watch / notify 见下一节。
 
 ## 事件订阅与通知中心（v0.3.0 第二步，首轮）
 
