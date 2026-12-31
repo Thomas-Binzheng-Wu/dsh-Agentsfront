@@ -1,4 +1,4 @@
-// apps/notify/lib.mjs —— 通知中心（v0.3.0 第二步；来源 task blocked + handoff 邀请；只投 DSH 主会话）
+// apps/notify/lib.mjs —— 通知中心（来源 task blocked + handoff 邀请；目标 DSH 主会话 / Codex 线程）
 // 数据：data/notify/state.json；锁：data/notify/notify.lock（写后评估、clock 补查、list 读取共用）
 // 可重查状态 -> 空闲时一次唤醒：原应用（task/handoff）仍是唯一真相；唤醒只是提示去 notify list 拉当前有效事项。
 import fs from 'node:fs'
@@ -10,6 +10,7 @@ import { loadAccounts } from '../../core/accounts.mjs'
 import * as T from '../task/lib.mjs'
 import * as H from '../handoff/lib.mjs'
 import * as W from '../watch/lib.mjs'
+import { codexActivityFor } from './codex-activity.mjs'
 import { INBOX_PATH, COLLAB_DIR, ROOMS_PATH, resolveDeliveryTarget, ensureOwnerToRoom, inboxHas } from '../../core/transport.mjs'
 import { workRuntimeFor, readWorkState, isPresenceMember } from '../../core/presence.mjs'
 
@@ -23,6 +24,38 @@ const WAKES_MAX = 300
 
 const iso = (ms) => new Date(ms).toISOString()
 const safe = (v) => { const s = String(v ?? ''); return typeof s.toWellFormed === 'function' ? s.toWellFormed() : s }
+const RECEIPTS_PATH = path.join(COLLAB_DIR, 'inbox-receipts.jsonl')
+
+function readReceipts() {
+  try {
+    return fs.readFileSync(RECEIPTS_PATH, 'utf8').split(/\r?\n/).filter(Boolean)
+      .map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+  } catch { return [] }
+}
+function latestReceiptForEntry(entryId) {
+  const list = readReceipts()
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].id === entryId) return list[i]
+  return null
+}
+function latestOkReceiptAt(roomId) {
+  const list = readReceipts()
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].room === roomId && list[i].ok === true) {
+      const t = Date.parse(list[i].at)
+      return Number.isFinite(t) ? t : null
+    }
+  }
+  return null
+}
+function codexCooldownRemaining(account, now) {
+  let cfg = null
+  try { cfg = JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, 'codex.json'), 'utf8')) } catch { cfg = null }
+  const cool = Number(cfg && cfg.agentCooldownMs !== undefined ? cfg.agentCooldownMs : 60000)
+  if (!(cool > 0)) return 0
+  const last = latestOkReceiptAt('owner-to-' + account.id)
+  if (last === null) return 0
+  return Math.max(0, cool - (now - last))
+}
 
 export function emptyNotifyState() {
   return { version: 1, lastSeq: 0, wakes: [], known: {}, lastSweepAt: null, lastError: null }
@@ -192,37 +225,64 @@ function sameItems(a, b) {
   return norm(a) === norm(b)
 }
 
-// ── 忙闲：只看目标 DSH 主会话；不借用同账号其他会话 ──────────────────
+// ── 忙闲：只看目标 DSH 主会话 / Codex 线程；不借用同账号其他会话 ──────
 
 export function targetIdleFor(account, now = Date.now()) {
   let route
   try { route = resolveDeliveryTarget(account) } catch (e) { return { state: 'unsupported', error: safe(e && e.message || e) } }
   if (!route || route.error) return { state: 'unsupported', error: route && route.error ? route.error : '没有投递目标' }
-  if (route.kind !== 'dsh') return { state: 'unsupported', error: '第一轮只接 DSH 主会话（当前 ' + route.kind + '）' }
-  const sid = route.member && route.member.sessionId
-  if (!sid) return { state: 'unsupported', error: '解析不到目标会话' }
+  if (route.kind !== 'dsh' && route.kind !== 'codex') return { state: 'unsupported', error: '目前只接 DSH 主会话与 Codex 线程（当前 ' + route.kind + '）' }
+  let workKey
+  if (route.kind === 'dsh') {
+    const sid = route.member && route.member.sessionId
+    if (!sid) return { state: 'unsupported', error: '解析不到目标会话' }
+    workKey = 'session:' + sid
+  } else {
+    const threadId = route.member && route.member.threadId
+    if (!threadId) return { state: 'unsupported', error: '解析不到 Codex 线程' }
+    workKey = 'bridge:codex:' + String((route.member && route.member.target) || 'primary')
+  }
   let runtime
   try { runtime = workRuntimeFor(account.id, now) } catch (e) { return { state: 'unknown', route, error: safe(e && e.message || e) } }
-  if (runtime.state === 'idle') return { state: 'idle', route }
+  // Codex：能否叫醒以 rollout 的 task_started/task_complete/turn_aborted 标记为准（work-state 的
+  // bridge key 只覆盖 codex queue 调用本身）；活动未知/过期按白龙 D61 口径 fail-open（不因读不到而永不唤醒）。
+  if (route.kind === 'codex') {
+    const act = codexActivityFor(route.member.threadId)
+    if (act && act.known === true && act.running === true) return { state: 'busy', route, error: 'Codex 回合运行中（rollout）' }
+  }
   if (runtime.state === 'working') {
     try {
       const ws = readWorkState()
       const accounts = ws && ws.accounts && typeof ws.accounts === 'object' ? ws.accounts : {}
       const rec = Object.prototype.hasOwnProperty.call(accounts, account.id) ? accounts[account.id] : null
       const keys = rec && Array.isArray(rec.keys) ? rec.keys : []
-      if (keys.includes('session:' + sid)) return { state: 'busy', route }
-      return { state: 'unknown', route, error: 'working 不是目标会话（keys 不含 session:' + sid + '）；不借用其他会话状态' }
+      if (keys.includes(workKey)) return { state: 'busy', route }
+      return { state: 'unknown', route, error: 'working 不是目标会话（keys 不含 ' + workKey + '）；不借用其他会话状态' }
     } catch (e) { return { state: 'unknown', route, error: '读不了工作状态：' + safe(e && e.message || e) } }
+  }
+  if (route.kind === 'codex' || runtime.state === 'idle') {
+    if (route.kind === 'codex') {
+      const left = codexCooldownRemaining(account, now)
+      if (left > 0) return { state: 'cooldown', route, error: '刚投递过 Codex，冷却剩余 ' + Math.ceil(left / 1000) + ' 秒' }
+    }
+    return { state: 'idle', route }
   }
   return { state: 'unknown', route, error: '工作状态未知' }
 }
 
 // ── 投递（模拟桥可注入 deliver；默认走 dsh-collab owner-to-<账号> inbox，不写私聊记录） ──
 
-export function deliverDshWake(account, wake, { now = Date.now() } = {}) {
+function targetOf(account, route) {
+  const room = 'owner-to-' + account.id
+  if (route.kind === 'dsh') return { kind: 'dsh', sessionId: route.member.sessionId, room }
+  if (route.kind === 'codex') return { kind: 'codex', target: String(route.member.target || 'primary'), threadId: route.member.threadId || null, room }
+  return { kind: route.kind, room }
+}
+
+export function deliverWake(account, wake, { now = Date.now() } = {}) {
   const route = resolveDeliveryTarget(account)
   if (!route || route.error) throw new Error(route && route.error ? route.error : '没有投递目标')
-  if (route.kind !== 'dsh') throw new Error('第一轮只接 DSH 主会话（当前 ' + route.kind + '）')
+  if (route.kind !== 'dsh' && route.kind !== 'codex') throw new Error('目前只接 DSH 主会话与 Codex 线程（当前 ' + route.kind + '）')
   // 群聊房间表必须存在且合法（不自动建空表覆盖）
   let rooms
   try { rooms = JSON.parse(fs.readFileSync(ROOMS_PATH, 'utf8')) } catch (e) { throw new Error('读不了群聊房间表：' + ROOMS_PATH + '（' + safe(e && e.message || e) + '）') }
@@ -248,8 +308,9 @@ export function deliverDshWake(account, wake, { now = Date.now() } = {}) {
   }
   fs.mkdirSync(COLLAB_DIR, { recursive: true })
   fs.appendFileSync(INBOX_PATH, JSON.stringify(entry) + '\n')
-  return { entryId: wake.entryId, target: { kind: 'dsh', sessionId: route.member.sessionId, room: roomId } }
+  return { entryId: wake.entryId, target: targetOf(account, route) }
 }
+export const deliverDshWake = deliverWake
 
 // ── 唤醒状态 ────────────────────────────────────────────────────────
 
@@ -275,7 +336,7 @@ function createWake(state, account, route, items, now) {
   const { source, sources } = sourcesOf(items)
   return {
     id, seq: Number(state.lastSeq), account: account.id, source, sources,
-    target: { kind: 'dsh', sessionId: route.member.sessionId, room: 'owner-to-' + account.id },
+    target: targetOf(account, route),
     state: 'claimed', items: items.map((x) => ({ ...x })),
     entryId: 'notify-' + id,
     createdAt: at, claimedAt: at, enqueuedAt: null, readAt: null, closedAt: null, closeReason: null,
@@ -304,11 +365,11 @@ function recheckForEnqueue(account, state, now, accounts = null) {
 /**
  * 评估通知：写操作后立即调用 / clock sweep 补查 / 手动 sweep。
  * - 同一账号同一来源最多一个打开唤醒（claimed/enqueued/failed/unknown）；打开期间新阻塞只更新 items；
- * - 无打开唤醒时，仅当订阅 wake=true、未暂停、存在未读新阻塞（episode 未在 known 中）、目标 DSH 主会话 idle 才领取 wake ID；
+ * - 无打开唤醒时，仅当订阅 wake=true、未暂停、存在未读新事项、目标 DSH 主会话 / Codex 线程 idle 才领取 wake ID；
  * - 领取后先落盘 claimed，入队前再次复核（订阅/有效项/忙闲），失败则关闭且不写 inbox；
  * - enqueued / unknown 不自动重发；failed（明确未入队）在补查时可重试；stale claimed 无入队证据转 unknown。
  */
-export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = deliverDshWake, accounts = null } = {}) {
+export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = deliverWake, accounts = null } = {}) {
   return withNotifyLock(() => {
     const sres = readNotifyState()
     if (sres.error) throw new Error(sres.error)
@@ -339,6 +400,21 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
         pushHistory(w, 'unknown', w.error, nowIso)
         results.push({ account: w.account, action: 'unknown', wakeId: w.id })
       }
+    }
+    // 1b) Codex 唤醒回执：入队后 dsh-collab 明确 dispatch-failed（非 held、且发生在最近一次投递尝试之后）→ 转 failed 让补查重试
+    for (const w of state.wakes) {
+      if (!w || w.state !== 'enqueued') continue
+      if (!w.target || w.target.kind !== 'codex') continue
+      const r = latestReceiptForEntry(w.entryId)
+      if (!r || r.ok === true || r.reason === 'held') continue
+      if (r.reason !== 'dispatch-failed' || !/未投递/.test(String(r.error || ''))) continue
+      const attemptAt = Date.parse(w.deliveryAttemptAt || w.enqueuedAt || w.createdAt || '')
+      const at = Date.parse(r.at || '')
+      if (!Number.isFinite(at)) continue
+      if (Number.isFinite(attemptAt) && at < attemptAt) continue
+      w.state = 'failed'; w.error = safe(r.error || r.reason || 'dispatch-failed'); w.updatedAt = nowIso
+      pushHistory(w, 'failed', 'receipt: ' + w.error, nowIso)
+      results.push({ account: w.account, action: 'failed-receipt', wakeId: w.id, error: w.error })
     }
     // 2) 逐账号（成员 Agent）评估
     for (const account of accountsList) {
@@ -397,6 +473,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
           const ss = sourcesOf(wake.items)
           wake.source = ss.source; wake.sources = ss.sources
         }
+        wake.deliveryAttemptAt = nowIso
         try {
           const dr = deliver(account, wake, { now, accounts: accountsList })
           wake.state = 'enqueued'; wake.enqueuedAt = nowIso; wake.error = null; wake.updatedAt = nowIso
@@ -421,6 +498,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
             open.items = recheck.items.map((x) => ({ ...x }))
             const ss = sourcesOf(open.items)
             open.source = ss.source; open.sources = ss.sources
+            open.deliveryAttemptAt = nowIso
             try {
               const dr = deliver(account, open, { now, accounts: accountsList })
               open.state = 'enqueued'; open.enqueuedAt = nowIso; open.error = null; open.updatedAt = nowIso

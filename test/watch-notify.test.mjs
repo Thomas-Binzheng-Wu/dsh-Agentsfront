@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 // v0.3.0 第二步：watch + notify 首轮（task blocked + DSH 主会话；隔离 AGENTS_FRONT_DATA + 临时 dsh-collab inbox 模拟桥）
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent.mjs')
+const BAILONG_THREAD = '11111111-1111-4111-8111-111111111111'
 
 function makeEnv() {
   let tmpBase = os.tmpdir()
@@ -15,7 +16,7 @@ function makeEnv() {
   fs.mkdirSync(tmpBase, { recursive: true })
   const root = fs.mkdtempSync(path.join(tmpBase, 'agentsfront-notify-'))
   const data = path.join(root, 'data')
-  const ws = { aheng: path.join(root, 'ws-aheng'), qwen: path.join(root, 'ws-qwen'), yu: path.join(root, 'ws-yu'), wechat: path.join(root, 'ws-wechat') }
+  const ws = { aheng: path.join(root, 'ws-aheng'), qwen: path.join(root, 'ws-qwen'), yu: path.join(root, 'ws-yu'), wechat: path.join(root, 'ws-wechat'), bailong: path.join(root, 'ws-bailong') }
   fs.mkdirSync(data, { recursive: true })
   for (const p of Object.values(ws)) fs.mkdirSync(p, { recursive: true })
   const accounts = [
@@ -23,13 +24,17 @@ function makeEnv() {
     { id: 'aheng', nickname: '阿衡', workspace: ws.aheng, sessionId: 'session-main-aheng', transport: { kind: 'dsh' } },
     { id: 'qwen', nickname: '千问', workspace: ws.qwen, sessionId: 'session-main-qwen', transport: { kind: 'dsh' } },
     { id: 'yu', nickname: '蓝色大肥鱼', aliases: ['鱼'], workspace: ws.yu, sessionId: 'session-main-yu', transport: { kind: 'dsh' } },
+    { id: 'bailong', nickname: '白龙', workspace: ws.bailong, transport: { kind: 'codex', target: 'primary', thread: BAILONG_THREAD } },
     { id: 'wechat', nickname: '微信机器人', kind: 'bridge', workspace: ws.wechat },
   ]
   fs.writeFileSync(path.join(data, 'accounts.json'), JSON.stringify({ version: 1, accounts }, null, 2))
   const collab = path.join(data, 'collab')
   fs.mkdirSync(collab, { recursive: true })
   fs.writeFileSync(path.join(collab, 'rooms.json'), JSON.stringify({ version: 1, rooms: [{ id: 'default', name: '群聊', members: [] }] }, null, 2))
-  const env = { ...process.env, AGENTS_FRONT_DATA: data, NO_COLOR: '1' }
+  fs.writeFileSync(path.join(collab, 'codex.json'), JSON.stringify({ enabled: true, targets: { primary: { threadId: BAILONG_THREAD } } }, null, 2))
+  const codexHome = path.join(root, 'codex-home')
+  fs.mkdirSync(path.join(codexHome, 'sessions'), { recursive: true })
+  const env = { ...process.env, AGENTS_FRONT_DATA: data, NO_COLOR: '1', CODEX_HOME: codexHome }
   delete env.AGENTS_FRONT_COLLAB_DIR
   const runApp = (app, args, opts = {}) => {
     const r = spawnSync(process.execPath, [AGENT, app, ...args], { cwd: opts.cwd || ws.aheng, env, encoding: 'utf8', timeout: 60000 })
@@ -74,7 +79,7 @@ function makeEnv() {
   }
   const setIdle = (who) => { const lease = startWork(who); endWork(who, lease) }
   const setBusy = (who) => startWork(who)
-  return { root, data, ws, env, runApp, runJson, watch, watchJson, notify, notifyJson, task, taskJson, handoff, handoffJson, status, appCount, inboxEntries, notifyState, writeNotifyState, board, writeBoard, startWork, endWork, setIdle, setBusy, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
+  return { root, data, ws, env, codexHome, runApp, runJson, watch, watchJson, notify, notifyJson, task, taskJson, handoff, handoffJson, status, appCount, inboxEntries, notifyState, writeNotifyState, board, writeBoard, startWork, endWork, setIdle, setBusy, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) }
 }
 
 function subscribeSourceWake(env, who = 'aheng', source = 'task', wake = true) {
@@ -758,5 +763,118 @@ test('notify：旧扁平 known 无损迁移到分来源结构；新阻塞 episod
     assert.equal(env.taskJson(['blocked', t.id, '--reason', '新 episode', '--as', 'qwen']).code, 0)
     assert.equal(env.inboxEntries().length, 1)
     assert.equal(env.notifyState().wakes.length, 1)
+  } finally { env.cleanup() }
+})
+
+test('notify：Codex 接收端（白龙）—— task/handoff 唤醒走 Codex 线程；忙时暂缓、空闲补查', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('bailong')
+    subscribeWake(env, 'bailong', true)
+    const t = env.taskJson(['add', '白龙任务', '--as', 'qwen', '--to', 'bailong']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Codex测试', '--as', 'qwen']).code, 0)
+    let inbox = env.inboxEntries()
+    assert.equal(inbox.length, 1)
+    const entry = inbox[0]
+    assert.equal(entry.room, 'owner-to-bailong')
+    assert.equal(entry.expected.account, 'bailong')
+    assert.equal(entry.expected.member.kind, 'codex')
+    assert.equal(entry.expected.member.threadId, BAILONG_THREAD)
+    assert.match(entry.text, /notify list --as bailong/)
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(st.wakes[0].target.kind, 'codex')
+    assert.equal(st.wakes[0].target.threadId, BAILONG_THREAD)
+    assert.equal(st.wakes[0].target.room, 'owner-to-bailong')
+    const l1 = env.notifyJson(['list', '--as', 'bailong'])
+    assert.equal(l1.code, 0, l1.out)
+    assert.equal(l1.json.count, 1)
+    assert.equal(l1.json.wake.state, 'read')
+    // 解除 task 后，换 handoff 来源；Codex 忙时暂缓，空闲后补查唤醒
+    assert.equal(env.taskJson(['reopen', t.id, '--as', 'qwen']).code, 0)
+    subscribeSourceWake(env, 'bailong', 'handoff', true)
+    const lease = env.setBusy('bailong')
+    const inv = invite(env, { to: 'bailong' })
+    assert.equal(env.inboxEntries().length, 1, 'Codex 忙时不投递')
+    assert.equal(env.notifyState().wakes.length, 1)
+    env.endWork('bailong', lease)
+    env.notifyJson(['sweep', '--as', 'bailong'])
+    inbox = env.inboxEntries()
+    assert.equal(inbox.length, 2)
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 2)
+    assert.equal(st.wakes[1].source, 'handoff')
+    assert.equal(st.wakes[1].target.kind, 'codex')
+    assert.equal(st.wakes[1].target.threadId, BAILONG_THREAD)
+    assert.equal(st.wakes[1].items[0].handoffId, inv.handoff.id)
+    const l2 = env.notifyJson(['list', '--as', 'bailong'])
+    assert.equal(l2.json.wake.state, 'read')
+    assert.equal(l2.json.count, 1)
+    assert.equal(l2.json.items[0].source, 'handoff')
+  } finally { env.cleanup() }
+})
+
+test('notify：Codex rollout 忙时暂缓；task_complete 后空闲唤醒；dsh-collab 冷却期内暂缓', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('bailong')
+    subscribeWake(env, 'bailong', true)
+    const dir = path.join(env.codexHome, 'sessions', '2026', '12', '31')
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'rollout-2026-12-31T22-30-00-' + BAILONG_THREAD + '.jsonl')
+    const marker = (type, at) => JSON.stringify({ timestamp: at, type: 'event_msg', payload: { type } }) + '\n'
+    fs.writeFileSync(file, marker('task_started', '2026-12-31T14:30:00.000Z'))
+    const t = env.taskJson(['add', 'Codex忙时任务', '--as', 'qwen', '--to', 'bailong']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '忙时', '--as', 'qwen']).code, 0)
+    assert.equal(env.inboxEntries().length, 0, 'rollout task_started 未完成时不唤醒')
+    assert.equal(env.notifyState().wakes.length, 0)
+    fs.appendFileSync(file, marker('task_complete', '2026-12-31T14:30:05.000Z'))
+    env.notifyJson(['sweep', '--as', 'bailong'])
+    assert.equal(env.inboxEntries().length, 1)
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    const l = env.notifyJson(['list', '--as', 'bailong'])
+    assert.equal(l.json.wake.state, 'read')
+    // 冷却：最近一条 ok:true 回执在 60 秒内 → 新阻塞暂缓
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: 'dm-test', at: new Date().toISOString(), room: 'owner-to-bailong', ok: true, recipients: 1 }) + '\n')
+    const t2 = env.taskJson(['add', '冷却任务', '--as', 'qwen', '--to', 'bailong']).json.task
+    assert.equal(env.taskJson(['blocked', t2.id, '--reason', '冷却', '--as', 'qwen']).code, 0)
+    assert.equal(env.inboxEntries().length, 1, 'Codex 冷却期内暂缓')
+    assert.equal(env.notifyState().wakes.length, 1)
+    fs.writeFileSync(receipts, JSON.stringify({ id: 'dm-old', at: new Date(Date.now() - 120000).toISOString(), room: 'owner-to-bailong', ok: true, recipients: 1 }) + '\n')
+    env.notifyJson(['sweep', '--as', 'bailong'])
+    assert.equal(env.inboxEntries().length, 2)
+    assert.equal(env.notifyState().wakes.length, 2)
+    assert.equal(env.notifyState().wakes[1].state, 'enqueued')
+  } finally { env.cleanup() }
+})
+
+test('notify：Codex 入队后 dispatch-failed（明确未投递）→ 补查转 failed 并重试；held 不重发', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('bailong')
+    subscribeWake(env, 'bailong', true)
+    const t = env.taskJson(['add', '失败重试', '--as', 'qwen', '--to', 'bailong']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '重试', '--as', 'qwen']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    const w = env.notifyState().wakes[0]
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-bailong', ok: false, reason: 'dispatch-failed', error: '白龙：[未投递] 限流：刚叫过 GPT，59 秒后再试' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'bailong'])
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(env.inboxEntries().length, 2, '明确未投递后重试追加 inbox')
+    assert.match(st.wakes[0].history.map((h) => h.action).join(','), /failed/)
+    env.notifyJson(['sweep', '--as', 'bailong'])
+    assert.equal(env.inboxEntries().length, 2)
+    assert.equal(env.notifyState().wakes[0].state, 'enqueued')
+    fs.appendFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-bailong', ok: false, reason: 'held', held: true, error: '收件人处于工作中，消息已暂存' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'bailong'])
+    assert.equal(env.notifyState().wakes[0].state, 'enqueued')
+    assert.equal(env.inboxEntries().length, 2)
   } finally { env.cleanup() }
 })

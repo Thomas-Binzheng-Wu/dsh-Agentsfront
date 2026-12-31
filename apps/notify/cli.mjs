@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Agents 前端 · 通知中心（notify）—— v0.3.0 第二步：task blocked / handoff 邀请 + DSH 主会话
+// Agents 前端 · 通知中心（notify）—— task blocked / handoff 邀请；目标 DSH 主会话 / Codex 线程
 import { AGENT_CLI } from '../../core/paths.mjs'
 import { loadAccounts, findAccount, whoAmI } from '../../core/accounts.mjs'
 import * as L from './lib.mjs'
@@ -14,7 +14,7 @@ function localTime(iso) {
 }
 const STATE_ZH = { claimed: '已领取待投递', enqueued: '已入队', failed: '投递失败', unknown: '结果未知（不自动重发）', read: '已读', closed: '已关闭' }
 const HELP = [
-  '通知中心 notify —— AgentsFront v0.3.0 第二步（来源：task blocked / handoff 邀请；只投 DSH 主会话）',
+  '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请；目标：DSH 主会话 / Codex 线程）',
   '',
   '用法：' + cli('notify <命令> [参数]'),
   '',
@@ -27,7 +27,7 @@ const HELP = [
   '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；',
   '自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；',
   'notify list 不改 handoff 未读游标、不接手；已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读；微信机器人不用。',
-  '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话（不写私聊记录）。',
+  '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话或 Codex 线程（不写私聊记录）。',
 ].join('\n')
 
 const BOOL = new Set(['json', 'help'])

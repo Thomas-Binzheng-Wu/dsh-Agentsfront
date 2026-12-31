@@ -1,5 +1,15 @@
 # Changelog
 
+## 未发布 — watch/notify 第三轮：Codex 接收端（白龙）
+
+- 范围（主人 2026-12-31「先接白龙」）：`notify` 目标从 DSH 主会话扩到 **Codex 线程（白龙）**；不改 dsh-collab / 游戏连接器；qwen / antigravity 仍不支持；订阅仍按来源独立、默认 `wake=false`（白龙 task / handoff 均显式开启）。
+- 忙闲：Codex 用 rollout 的 `task_started/turn_started` → running、`task_complete/turn_complete/turn_aborted` → idle（适配自白龙 D61 `prototype/codex-activity.mjs` 的只读 reader；未知/过期/stale fail-open）；work-state 的 `bridge:codex:<target>` 只覆盖 `codex queue` 调用，作为附加忙信号；dsh-collab `agentCooldownMs`（默认 60s）内不投（读 inbox-receipts 最近一次 `ok:true`）→ `cooldown` 暂缓。
+- 投递：`owner-to-<账号>` inbox，`expected.member` 带 threadId；task/handoff/mixed 来源合并照旧。
+- 失败恢复：Codex 入队后回执 `dispatch-failed` 且错误明确「未投递」（限流/找不到 exe 等）→ 补查转 `failed` 并重试（`deliveryAttemptAt` 区分旧回执）；`held` 回执保持 `enqueued` 不重发；`状态未知` 不自动重发。
+- 测试：`watch-notify` 15→18 项（Codex 接收端 task/handoff 走 Codex 线程；rollout 忙时暂缓/`task_complete` 后唤醒；dsh-collab 冷却期内暂缓；dispatch-failed → failed → 重试；held 不重发）；全量 **81/81**。
+- 真机 E2E：白龙开 task+handoff `--wake`；14:28:14 合并唤醒 `wake-4-4b06` 首次入队被限流（`dispatch-failed` 未投递；当时旧实现只看 work-state=idle，rollout 实际 14:28:12 已 `task_started`）→ 修好 rollout 忙闲/冷却/回执恢复并重启 clock → 14:31:37 重试回执 `ok:true`；白龙 14:33:46 `notify list` 标 `read` → 14:34:02 `handoff accept h-mybns8b1-0d9b` → 试点任务 `t-mybns7pj-5358` / `t-mybns805-686a` done；无打开唤醒、known 清理、无 notify/watch 未读。忙时复验：`t-mybo272a-3eca` 在 rollout running 时标 blocked → 不建唤醒（targetIdleFor busy；work-state idle 不足以判断），冷却+空闲后 14:37:04 补 `wake-5-9bac`（回执 14:37:05 ok），白龙 14:37:20 标 read，任务 done。
+- 运行注意：改 notify 代码后仍须重启 `memo clock`（本次重启后 pid 34956）。版本号/tag 未动（待主人定）。
+
 ## v0.3.1 — 2026-12-31
 
 ### watch/notify 第二轮：handoff 邀请

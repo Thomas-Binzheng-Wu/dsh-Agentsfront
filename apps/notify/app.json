@@ -1,7 +1,7 @@
 {
   "id": "notify",
   "title": "通知中心",
-  "summary": "通知中心（来源 task blocked / handoff 邀请）：按订阅合并有效待办、notify.lock 下原子领取 wake ID、空闲时经 DSH 主会话投递一次唤醒；notify list 拉取当前有效事项（读取即确认已读）；不新增未读红点，不叫醒非订阅账号",
+  "summary": "通知中心（来源 task blocked / handoff 邀请）：按订阅合并有效待办、notify.lock 下原子领取 wake ID、空闲时经 DSH 主会话或 Codex 线程（白龙）投递一次唤醒；notify list 拉取当前有效事项（读取即确认已读）；不新增未读红点，不叫醒非订阅账号",
   "entry": "cli.mjs",
   "default": false,
   "aliases": [
@@ -13,7 +13,7 @@
     "list [--json]       我当前有效的待办（按已订阅来源：task blocked / handoff 邀请）；读取即把当前打开的唤醒标为已读、并确认已展示事项（不代替 handoff accept）",
     "show <wakeId> [--json]   看一次唤醒的详情（账号本人或主人；只读）",
     "sweep [--json]      手动补查一次（clock 每 15 秒也会跑）：清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒",
-    "规则：默认 wake=false（按来源独立；task --wake 不继承 handoff）；只有 watch 明确开唤醒、未暂停、DSH 主会话空闲、且存在未读新事项（task 按阻塞 episode、handoff 按邀请 id 去重）才唤醒；写后立即评估，入队前复核有效性",
+    "规则：默认 wake=false（按来源独立；task --wake 不继承 handoff）；只有 watch 明确开唤醒、未暂停、目标 DSH 主会话 / Codex 线程空闲、且存在未读新事项（task 按阻塞 episode、handoff 按邀请 id 去重）才唤醒；写后立即评估，入队前复核有效性",
     "同一账号跨来源最多一个打开唤醒（合并提示）；自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项、不改 handoff 游标；空忙信号缺失/过期=未知（不唤醒，等补查）；已入队或结果未知不自动重发；红点归原应用；serve/status 保持只读；微信机器人不用"
   ]
 }
