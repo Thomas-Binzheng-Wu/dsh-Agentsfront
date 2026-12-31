@@ -1,14 +1,5 @@
 # Changelog
 
-## 未发布
-
-- 工作钩子（运行时工作状态，与自报/签名分开）：新增 `agent presence hook start|heartbeat|end` —— lease id/token；默认 30m、最长 24h；同账号并发 lease 计数，最后一个结束才回 idle；过期读取时变 unknown（不显示空闲）；不改自报 `status` / 签名。状态文件 `work-state.json`（dsh-collab 目录；含 id/session/bridge/workspace 身份 keys、`cycle` 周期计数、`intervals` 工作区间），由 AgentsFront 写、dsh-collab 只读；坏数据拒写保原件。presence JSON/CLI/总览展示独立的 `runtime` 层（source: hook；label 从有效 lease 派生、仅本人/主人可见）；`__proto__` 等特殊账号 id 用自有属性写。
-- 总览页新增「工作中暂存」区块：读取 dsh-collab 的 `held.json`（收件人 working 时消息直接显示、不叫醒；空闲/过期后只放最早一条）；`/api.json` 增加 `held` / `heldTotal` / `heldError` 与成员 `runtime`（主人视角、所有用户文本 HTML 转义、只读不改文件）；按 `at` 再 `heldAt` 排序（与释放顺序一致），显示 failed/unknown/warning。
-- 工作钩子/暂存复核修复：memo 的 settle/list/retry 识别 held 为待释放（`note.delivery.state='held'`，不记失败、不自动重试、暂存期间 memo retry 拒绝）；sys 近 30 分钟失败回执不计 held（单独显示暂存条数）；总览标签派生、`__proto__` 账号、held 排序与告警提示同步。
-- 工作钩子/暂存复核修复（第二轮）：发送入队固定预期身份 `expected`（room/account/成员真实 sessionId/threadId）；work-state 按账号校验（坏记录只影响该账号，拒绝覆盖保原件）、已知旧格式（缺 cycle/intervals）无损迁移；end 封存工作区间按「最后有效到期与 end 较早者」；总览 held 支持旧格式（无 cycleSeen）并显式报未知坏格式（heldError）；memo retry 无回执/不在 inbox 时不再 TypeError，settle 也核对 held.json 待释放项（含 failed）不重开 attempt。
-- 投递回执白名单新增 `held`：outcome/code=held，固定说明「已暂存（收件人工作中，空闲后送进对话）」，不回传原始 `error`；`finishDelivery` 看到最新回执为 held 时提示已暂存（不叫醒）。
-- 测试：`test/work-hold.test.mjs` 6 项（hook lease/token/并发/心跳/TTL 过期/不改自报签名/坏 work-state 拒写、标签从有效 lease 派生、`__proto__` 账号自有键；总览 held 区块/API、at→heldAt 排序、状态/告警转义、只读；held 回执白名单；memo/sys 对 held 的处理；旧 work-state/held 无损迁移、按账号坏记录隔离、end 区间按最后到期截断；memo retry 无回执不抛 TypeError、held.json failed 项不重开 attempt）；全量 52 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6）。
-
 ## v0.2.0 — 2026-12-30
 
 - 成员状态（presence）：新增 `agent presence` 核心命令 —— `show [账号] [--all] [--json]` / `set <busy|free|away|waiting> [--note "…"] [--ttl 2h]` / `clear` / `signature set|clear`；数据 `data/presence/state.json`（core 锁 + 原子写；`AGENTS_FRONT_DATA` 隔离）。
@@ -23,6 +14,12 @@
 - 私聊补丁复核修复：搜索中私聊文件解析诊断只给主人（普通成员无论 JSON/文本/--with 都不输出无关 pair 文件名、路径、坏行数）；升级兼容旧高已读游标（新消息 seq 同时高过本对历史最大和双方旧游标；`markDmRead` 把旧高游标降回本对真实最大；升级后未打开线程也正常提示未读）；主人私聊与总览也过滤账号表之外的未知参与方（含 `retired.jsonl` 这类孤儿文件）。
 - 私聊补丁复核修复（第二轮）：已读游标/历史 seq 只读对象自有属性（constructor / __proto__ 等特殊账号 id 不再命中原型继承值），统一校验非负安全整数（坏游标/坏 seq 安全回退为 0，`markDmRead` 忽略非法 seq 并写回自有游标）；新 seq 的 +1 溢出（MAX_SAFE_INTEGER）明确报错且不写记录；新增特殊 ID 无历史、坏游标/坏 seq/溢出测试，原有高游标测试保留。
 - 测试：新增 `test/presence.test.mjs` 13 项（自报/TTL/过期、签名独立持久化、单行/限长/emoji、权限与通信信号、status 不变、并发锁、群成员强标识与换序/歧义、桥/DSH 跨桥跨 target 边界与正例、私聊按完整 from/to 聚合与坏行、同名未绑定成员歧义、回执白名单与未知/跳过、state 坏数据（含旧存多行/空白/超长/行分隔符）拒写保原件、网页安全显示）；新增 `test/wechat-pair.test.mjs` 8 项（碰撞 pair 文件下 dm 展示/未读/已读游标；搜索与 --with 及未知参与方过滤；总览 dmRecent/线程名与孤儿文件过滤；诊断只给主人（JSON/文本/--with）；旧高游标读后归一与双向新消息未读；不打开线程时旧游标下双向新消息未读；特殊账号 ID constructor/__proto__ 无历史游标首条消息不写 null；坏游标/坏历史 seq 安全回退与 +1 溢出明确报错不写记录）；全量 46 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8）。
+- 工作钩子（运行时工作状态，与自报/签名分开）：新增 `agent presence hook start|heartbeat|end` —— lease id/token；默认 30m、最长 24h；同账号并发 lease 计数，最后一个结束才回 idle；过期读取时变 unknown（不显示空闲）；不改自报 `status` / 签名。状态文件 `work-state.json`（dsh-collab 目录；含 id/session/bridge/workspace 身份 keys、`cycle` 周期计数、`intervals` 工作区间），由 AgentsFront 写、dsh-collab 只读；坏数据拒写保原件。presence JSON/CLI/总览展示独立的 `runtime` 层（source: hook；label 从有效 lease 派生、仅本人/主人可见）；`__proto__` 等特殊账号 id 用自有属性写。
+- 总览页新增「工作中暂存」区块：读取 dsh-collab 的 `held.json`（收件人 working 时消息直接显示、不叫醒；空闲/过期后只放最早一条）；`/api.json` 增加 `held` / `heldTotal` / `heldError` 与成员 `runtime`（主人视角、所有用户文本 HTML 转义、只读不改文件）；按 `at` 再 `heldAt` 排序（与释放顺序一致），显示 failed/unknown/warning。
+- 工作钩子/暂存复核修复：memo 的 settle/list/retry 识别 held 为待释放（`note.delivery.state='held'`，不记失败、不自动重试、暂存期间 memo retry 拒绝）；sys 近 30 分钟失败回执不计 held（单独显示暂存条数）；总览标签派生、`__proto__` 账号、held 排序与告警提示同步。
+- 工作钩子/暂存复核修复（第二轮）：发送入队固定预期身份 `expected`（room/account/成员真实 sessionId/threadId）；work-state 按账号校验（坏记录只影响该账号，拒绝覆盖保原件）、已知旧格式（缺 cycle/intervals）无损迁移；end 封存工作区间按「最后有效到期与 end 较早者」；总览 held 支持旧格式（无 cycleSeen）并显式报未知坏格式（heldError）；memo retry 无回执/不在 inbox 时不再 TypeError，settle 也核对 held.json 待释放项（含 failed）不重开 attempt。
+- 投递回执白名单新增 `held`：outcome/code=held，固定说明「已暂存（收件人工作中，空闲后送进对话）」，不回传原始 `error`；`finishDelivery` 看到最新回执为 held 时提示已暂存（不叫醒）。
+- 测试：`test/work-hold.test.mjs` 6 项（hook lease/token/并发/心跳/TTL 过期/不改自报签名/坏 work-state 拒写、标签从有效 lease 派生、`__proto__` 账号自有键；总览 held 区块/API、at→heldAt 排序、状态/告警转义、只读；held 回执白名单；memo/sys 对 held 的处理；旧 work-state/held 无损迁移、按账号坏记录隔离、end 区间按最后到期截断；memo retry 无回执不抛 TypeError、held.json failed 项不重开 attempt）；全量 52 项（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6）。
 
 ## v0.1.3 — 2026-12-30
 
