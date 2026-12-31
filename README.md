@@ -23,6 +23,21 @@
 | `sys` | `doctor` `selfcheck` `自检` `体检` | 只读环境自检 11 项（进程 / 数据根 / 闹钟 / 队列积压与回执 / 桥 / 微信 / 静默队列 / 锁 / 磁盘 / 数据占用） |
 | `task` | `todo` `tasks` `任务` | 任务板：`add/claim/assign/blocked/done/reopen/rm`，原子认领、未读红点、权限划分 |
 | `kb` | `knowledge` `share` `知识` | 共享知识：带来源与时间的公共事实/约定，`add/list/show/search/edit/rm`，可搜索、未读红点 |
+| `project` | `projects` `项目` | 项目空间（v0.3.0 第一步）：成员、任务/资料引用（只存 task/kb/drop 原始 ID）；成员/主人可见，创建者/主人可改；未读红点按项目自身更新 |
+| `handoff` | `handoffs` `交接` | 交接单（v0.3.0 第一步）：`draft/deliver/accept/return/withdraw/list/show`；已送达记录与任务归属同写 `board.json` 一次原子提交；`board.lock` 全程；只挂未读红点不叫醒 |
+
+## 项目空间与交接单（v0.3.0 第一步）
+
+**`project`（项目空间）**：`create "<标题>" [--desc …] [--member a,b] [--task t-…] [--ref app:id]`、`add-member/remove-member`、`add-task/remove-task`、`add-ref/remove-ref`、`list/show/rm`；数据 `data/project/`（`projects.json` / `seen.json` / `project.lock`）。只关联原应用 ID，不复制内容、不扩大原权限；成员/主人可见，修改=创建者/主人（`owner` 可为成员，微信机器人不可）。`project list` 清项目未读，`show` 不清。
+
+**`handoff`（交接单）**：`draft <任务id> --to <账号> [--project <项目>] --verified … --open … --next … --acceptance … [--note …] [--ref app:id]…` → `deliver <草稿id> [--ttl 7d]` → 接收人 `accept <id>` / `return <id> --reason …`，发起人 `withdraw <id>`；`drafts` / `rm-draft <草稿id>` / `list [--state …]` / `show <id>`。
+
+- 正文四项（`verified/open/next/acceptance`）去空白后必填、各 ≤1000 Unicode 码点；`note`、退回理由 ≤1000；`refs` ≤20；TTL 60s–30d（默认 7d，从送达算）；`--to` 只能是 Agent 账号（`kind` 为空），允许 `from==to`；`deliver` 拒绝 `done` 任务（先 `task reopen`）。
+- 一致性：所有写操作共用 `data/task/board.lock`；涉及项目校验时锁顺序固定 `project.lock → board.lock`。`deliver` 只读任务快照（不 `touch`、不动 `task.seq`），一次 `board.json` 原子替换写记录，再清草稿（残留按 id 幂等）；`accept` 在一次替换里同时写接手结果、负责人和任务 history（`touch` 一次；`blocked` 保留状态与原因）；`return`/`withdraw`/过期各写一次；删任务/缺 `seq`/改派后改回按冲突；过期读侧按 `expiresAt` 判、不依赖扫描（`accept`/`return`/`withdraw` 碰到过期落盘 `expired`）。
+- 幂等与可见性：`deliver` 命中已送达记录时先核验调用者是否原发起人，再清残留草稿/返回结果（草稿已删后的重复请求也只给原发起人）；送达拒绝缺失或无效 `task.seq`；过期落盘成功后才由 CLI 报错退出。`project show`/`handoff show`/`list --json` 的待交接摘要只给 from/to/owner；**引用按来源权限过滤**（drop 用 `canSee`、task 查存在、kb 公开、未知隐藏），无权查看的引用连 ID 都不显示（JSON 只带可见引用 + 隐藏数量）；公开 `task.history` 的接手记录不带交接单号与正文。
+- 未读：红点归原应用——`handoff` 红点=发给我的 `delivered` 且未过期、`seq` 大于游标的邀请；无筛选 `handoff list` 在锁内把游标推到 `max(旧值, 本次快照 handoffSeq)`，带 `--state` 不推进，`show` 不清；接手/退回不改红点归属规则（终态不再计入）。`project` 红点=我是成员且 `project.seq` 大于游标的项目（`project list` 清零）。`status` 汇总各 app，不重复计数；`serve` 只读。
+- 数据：草稿 `data/handoff/drafts.json`、未读游标 `data/handoff/seen.json`；已送达记录 `data/task/board.json` 的 `handoffs`（`handoffSeq` 独立计数，旧板缺字段时无损补默认值）。
+- 范围：这是 v0.3.0 第一步；`watch` / 通知合并（第二步）尚未实现。
 
 ## Bridge 按需配置（不随仓库附带）
 
@@ -126,7 +141,7 @@ agent.mjs            唯一入口（核心命令 + app 路由 + guide）
 core/                账号、未读注册表、成员状态、锁、投递、app 发现、搜索、总览页
 apps/<id>/           app.json / cli.mjs / 可选 lib.mjs / unread.mjs
 examples/            可复制模板（accounts.example.json）
-data/                运行数据（accounts.json、presence/、wechat/、memo/、task/、kb/、drop/ …）——已在 .gitignore
+data/                运行数据（accounts.json、presence/、wechat/、memo/、task/、kb/、drop/、project/、handoff/ …）——已在 .gitignore
 test/                node:test 隔离测试
 .github/workflows/   打 tag 自动发 Release
 ```
@@ -144,10 +159,10 @@ test/                node:test 隔离测试
 
 ```powershell
 npm test
-# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs
+# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs test/project.test.mjs test/handoff.test.mjs
 ```
 
-当前 52 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6）。
+当前 63 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6 + project 3 + handoff 8）。
 
 ## 版本与发布
 

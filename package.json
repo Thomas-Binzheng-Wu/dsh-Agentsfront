@@ -19,7 +19,7 @@
   },
   "scripts": {
     "start": "node agent.mjs help",
-    "test": "node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs"
+    "test": "node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs test/project.test.mjs test/handoff.test.mjs"
   },
   "engines": {
     "node": ">=20"

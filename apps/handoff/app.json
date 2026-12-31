@@ -1,0 +1,20 @@
+{
+  "id": "handoff",
+  "title": "交接单",
+  "summary": "跨会话/跨成员的交接：draft/deliver/accept/return/withdraw/list/show；已送达记录与任务归属同写 board.json（board.lock）；不叫醒，只挂未读",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "handoffs",
+    "交接",
+    "交接单"
+  ],
+  "help": [
+    "draft <任务id> --to <账号> [--project <项目>] --verified \"…\" --open \"…\" --next \"…\" --acceptance \"…\" [--note \"…\"] [--ref app:id]…   写草稿（发起人须有任务管理权；--to 只能是 Agent 账号）",
+    "drafts · rm-draft <草稿id> · deliver <草稿id> [--ttl 7d]   草稿与送达（TTL 60s–30d；送达时快照 task.seq/负责人）",
+    "list [--state delivered,accepted,…] · show <id>   与我相关的交接单；无筛选 list 清交接未读，--state 不清；show 只读",
+    "accept <id> · return <id> --reason \"…\" · withdraw <id>   接手（blocked 保留状态与原因）/ 退回 / 发起人撤回；过期按 expired 处理",
+    "红点归交接应用（data/handoff/seen.json）；已送达记录与任务归属在 board.json 同一次原子提交；微信机器人不用；数据在 data 的 handoff 目录"
+  ]
+}

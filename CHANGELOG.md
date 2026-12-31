@@ -1,5 +1,16 @@
 # Changelog
 
+## 未发布 — v0.3.0 第一步（project + handoff）
+
+- 新增 app `project`（项目空间）：`create/add-member/remove-member/add-task/remove-task/add-ref/remove-ref/list/show/rm`；数据 `data/project/{projects.json,seen.json,project.lock}`。成员/主人可见、创建者/主人可改；只存 task/kb/drop 原始 ID 引用，不复制内容、不扩大原权限；`project` 未读=成员可见的项目自身更新（`list` 清零、`show` 不清）。
+- 新增 app `handoff`（交接单）：`draft/drafts/rm-draft/deliver/list/show/accept/return/withdraw`；草稿 `data/handoff/drafts.json`、未读游标 `data/handoff/seen.json`；已送达记录写入 `data/task/board.json` 的 `handoffs`（独立 `handoffSeq`），旧板缺字段读取时无损补默认值。
+- 一致性：handoff 所有写共用 `data/task/board.lock`；涉及项目校验（带 `--project` 的送达/接手）按 `project.lock → board.lock` 顺序并复核项目、双方成员和发起人任务管理权。`deliver` 仅快照 `task.seq`/负责人/状态、不 `touch` 任务；成功后一次 `board.json` 原子替换写记录，再删草稿；残留草稿按 id 幂等清理（不重复发单）。`accept` 在同一次 `board.json` 替换中写接手结果、负责人和任务 history（`touch` 一次；`blocked` 保留状态与 `blockedReason`，不改阻塞）；`return`/`withdraw` 不改任务。删任务/缺 `seq`/改派后改回按冲突；`withdraw` 不校验任务快照；过期在读侧按 `expiresAt` 判（`accept`/`return`/`withdraw` 碰到过期落盘 `expired`，不能覆盖为其他终态）。
+- 校验：交接单四项正文（`verified/open/next/acceptance`）去空白后必填、各自、`note` 与退回理由各 ≤1000 个 Unicode 码点；`refs` ≤20（仅 `app:id`）；TTL 含两端 60s–30d，默认 7d（从送达算）；`--to` 只能是已注册且 `kind` 为空的 Agent 账号；`from` 沿用任务管理权（`owner`/创建者/负责人），排除 bridge；允许 `from==to`；带 `--project` 要求发起人与接收人都是项目成员；`deliver` 拒绝 `done` 任务（须先显式 `task reopen`）。
+- 未读与只读：`handoff` 红点=发给我的 `delivered`（未过期）且 `seq` 大于游标；无筛选 `handoff list` 锁内推进到 `max(旧值, 本次快照 handoffSeq)`（读 100 后新到 101 仍未读），带 `--state` 不推进全局游标，`show` 不清；`project` 红点独立计项目自身更新，不重复计任务或交接事件；`serve`/`status` 仍只读，不叫醒。
+- 白龙复审补注（2026-12-31，已并入）：`deliver` 幂等分支先核验 `actor === 记录.from`（草稿已删后的重复请求也只给原发起人查结果），送达拒绝缺失/无效 `task.seq`；过期（accept/return/withdraw）先落盘 `expired` 再提交返回，**CLI 在提交成功后报错退出**（不在保存前 throw 丢写）；不嵌套锁、不二次 save，清残稿只在 board 替换成功后；`project show`（文本与 `--json`）的待交接摘要只给 from/to/owner，`project list --json` / `handoff list/show --json` 的引用按来源权限过滤——drop 用自身 `canSee`、task 查存在、kb 公开、未知 app 隐藏，**无权限的 drop 引用连 ID 都隐藏**（只计隐藏数量）；公开 `task.history` 的接手记录只记 `handoff-accepted` 与接手人，不带交接单号/正文。
+- 测试：新增 `test/project.test.mjs` 3 项、`test/handoff.test.mjs` 8 项（基本流/未读/快照、字段与权限校验、TTL/refs、拒绝 done、自交接、退回/撤回/过期/冲突、projectId 成员校验含 owner、并发接手只成功一次、幂等送达与未授权重试、旧 board 兼容、坏数据、移除成员与接手并发锁序、引用权限隐藏；接手后 `board.seq` 只 +1 且 `task.seq === board.seq`、过期后重读仍 expired、deliver 缺 seq 拒绝）；全量 **63/63**（原 52 + 11）。
+- 范围：v0.3.0 第一步；`watch` / 通知中心（第二步）未实现；不改 `serve`、dsh-collab、桥和游戏连接器。
+
 ## v0.2.0 — 2026-12-31
 
 - 成员状态（presence）：新增 `agent presence` 核心命令 —— `show [账号] [--all] [--json]` / `set <busy|free|away|waiting> [--note "…"] [--ttl 2h]` / `clear` / `signature set|clear`；数据 `data/presence/state.json`（core 锁 + 原子写；`AGENTS_FRONT_DATA` 隔离）。

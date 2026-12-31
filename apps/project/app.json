@@ -1,0 +1,20 @@
+{
+  "id": "project",
+  "title": "项目空间",
+  "summary": "多 Agent 项目的成员与关联：create/add-member/add-task/add-ref/list/show/rm；只关联 task/kb/drop 的原始 ID，不扩大原权限；只挂未读红点不叫醒",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "projects",
+    "项目",
+    "项目空间"
+  ],
+  "help": [
+    "create \"<标题>\" [--desc \"…\"] [--member a,b] [--task t-…] [--ref app:id]   新建项目（创建者自动成员）",
+    "add-member <项目> <账号> · remove-member <项目> <账号>   成员（不能移出创建者）",
+    "add-task <项目> <任务id> · remove-task <项目> <任务id> · add-ref <项目> <app:id> · remove-ref <项目> <app:id>",
+    "list · show <项目> · rm <项目>   成员/主人可见；修改=创建者/主人；list 清自己的项目未读，show 不清",
+    "项目只存 task/kb/drop 原始 ID 引用，不复制内容、不扩大原权限；微信机器人不用；数据在 data 的 project 目录"
+  ]
+}

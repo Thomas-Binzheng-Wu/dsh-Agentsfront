@@ -26,7 +26,7 @@ export function parseTaskRef(raw) {
   if (/^task:/i.test(s)) s = s.slice(5)
   return ID_RE.test(s) ? s : null
 }
-export function emptyBoard() { return { version: 1, seq: 0, tasks: [] } }
+export function emptyBoard() { return { version: 1, seq: 0, handoffSeq: 0, tasks: [], handoffs: [] } }
 
 export function readBoard() {
   let raw
@@ -39,6 +39,10 @@ export function readBoard() {
   try { j = JSON.parse(raw) } catch { return { board: null, error: '任务板不是合法 JSON：' + BOARD_PATH } }
   if (!j || typeof j !== 'object' || !Array.isArray(j.tasks)) return { board: null, error: '任务板格式不对：' + BOARD_PATH }
   if (!Number.isFinite(Number(j.seq))) j.seq = j.tasks.reduce((n, t) => Math.max(n, Number(t && t.seq) || 0), 0)
+  // v0.3.0 step 1：已送达的交接单与任务归属同写 board.json（旧板缺这两个字段时补默认值）
+  if (!Array.isArray(j.handoffs)) j.handoffs = []
+  if (!Number.isFinite(Number(j.handoffSeq))) j.handoffSeq = 0
+  j.handoffSeq = Math.max(Number(j.handoffSeq) || 0, ...j.handoffs.map((h) => Number(h && h.seq) || 0))
   return { board: j, error: null }
 }
 export function readSeen() {
@@ -97,6 +101,11 @@ function touch(board, task, actor, action, note) {
   if (note) h.note = String(note)
   task.history.push(h)
   return seq
+}
+
+/** 供 handoff 在同一把 board.lock / 同一份 board.json 里改任务时使用（只给任务本身变更调用）。 */
+export function touchTask(board, task, actor, action, note) {
+  return touch(board, task, actor, action, note)
 }
 
 export function createTask(board, seen, { actor, title, desc = '', priority = 'P2', assignee = null, now = Date.now() }) {
