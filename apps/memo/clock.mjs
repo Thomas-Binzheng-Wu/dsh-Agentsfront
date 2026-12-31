@@ -8,6 +8,7 @@ import {
 } from './lib.mjs';
 import { settleDue } from './settle.mjs';
 import { flushQuietQueueIfDue } from '../wechat/quiet.mjs';
+import { sweepNotify } from '../notify/lib.mjs';
 
 const INTERVAL = Math.max(1000, Number(process.env.MEMO_TICK_MS) || 15000);
 fs.mkdirSync(MEMO_DIR, { recursive: true });
@@ -94,6 +95,12 @@ function tick() {
     else log('failed #' + r.seq + ' owner=' + r.owner + (r.to ? ' -> ' + r.to : '') + ': ' + r.error);
   }
   // 微信静默队列补发：非静默窗口内有排队消息就合并发（失败 60 秒后再试，不每 15 秒狂试）
+  // v0.3.0 第二步：通知补查（清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒）；独立检查，出错不影响备忘录
+  try {
+    const nout = sweepNotify();
+    const interesting = (nout.results || []).filter((r) => r.action !== 'deferred');
+    if (interesting.length) log('notify sweep: ' + interesting.map((r) => r.account + ':' + r.action + (r.wakeId ? ' ' + r.wakeId : '') + (r.error ? ' (' + r.error + ')' : '')).join(' | '));
+  } catch (e) { log('notify sweep error: ' + (e && e.message ? e.message : String(e))); }
   if (!flushingQuiet && Date.now() >= nextQuietFlushAt) {
     flushingQuiet = true;
     flushQuietQueueIfDue().then((r) => {

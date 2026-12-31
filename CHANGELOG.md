@@ -1,5 +1,16 @@
 # Changelog
 
+## 未发布 — v0.3.0 第二步首轮（watch + notify）
+
+- 新增 app `watch`（事件订阅偏好）：`add <来源> [--wake]` / `list` / `on|off` / `pause|resume` / `rm`；数据 `data/watch/subscriptions.json`（`watch.lock`）。首轮只支持来源 `task`（任务阻塞）；**默认 `wake=false`**，显式 `--wake`/`watch on task` 才同意唤醒；不产生未读。
+- 新增 app `notify`（通知中心首轮）：`list` / `show <wakeId>` / `sweep`；数据 `data/notify/state.json`，锁 `data/notify/notify.lock`。`notify list` 拉取当前有效 `task blocked` 待办（账号是任务创建者或负责人且已订阅 `task`），**读取即确认**：把打开唤醒标 `read`、把已展示阻塞的 episode 记入 `known`；已读不代表阻塞解除。`notify show` 只读（本人或主人）；`notify sweep` 手动补查。
+- 触发：任务板写成功（`blocked/claim/assign/done/reopen/rm`，`board.lock` 已释放）后**立即评估**（`task CLI` 内调用；通知评估失败不影响任务命令，留待 clock）。`memo clock` 每 15 秒独立 `sweepNotify`：清过期、更新打开唤醒 items、恢复明确未投递、空闲后补唤醒；出错只记日志不影响备忘录。
+- 合并语义：同一账号同一来源最多一个打开唤醒（`claimed/enqueued/failed/unknown`）；打开期间新阻塞只更新 items、不新建。阻塞 episode = task.history 末尾连续 `blocked` 段（允许 `handoff-accepted` 中性动作）的第一条 `blocked` 下标：同一阻塞重复上报不重醒、解除（reopen/done/assign）后再阻塞算新 episode 可再醒、纯进度更新不唤醒。`notify list` 展示当前全部有效项（已解除的不出现）。
+- 忙闲：仅看目标 DSH 主会话（`accounts.sessionId` 锁定的会话）的 work-state：working 且 keys 含 `session:<目标会话>` = 忙；idle = 闲；缺失/过期/不匹配 = unknown（不唤醒，等补查）；不借用同账号其他会话状态；首轮只投 DSH 主会话（其它 transport unsupported）。
+- 投递与幂等：`notify.lock` 下原子领取 `wake-…` ID 并先落盘 `claimed`；入队前复核订阅（wake=true/未暂停）、有效项与目标忙闲；追加 dsh-collab `inbox.jsonl`（`owner-to-<账号>`、`expected` 指向账号主会话；与 memo 提醒同格式，不写私聊记录/dm）；记 `enqueued`。`enqueued`/`unknown` 不自动重发；明确 `failed`（未入队）可在补查重试；stale `claimed` 无入队证据转 `unknown` 保留诊断、不重发；结果未知仍作为打开唤醒阻止自动新建。
+- 边界：首轮只接 `task blocked` + 一条 DSH 主会话路径；不改 dsh-collab、桥、游戏连接器；`serve`/`status` 保持只读，`watch`/`notify` 不注册 `unread`；游戏日志只作回放样本。
+- 测试：新增 `test/watch-notify.test.mjs` 7 项（watch 默认/开关/暂停/退订/不产生未读；空闲 blocked 立即唤醒→list 读取即读→重复不重醒→解除后再阻塞可再醒；白龙五组策略场景：①空闲三批进度后同阻塞重复只醒一次 ②忙时阻塞空闲前解除不醒/仍有效则补查醒一次 ③解除一项只报剩余一项 ⑤两项有效合并一次唤醒且两项可见；默认 wake=false→on 后补查；pause/resume；投递明确失败留诊断+补查重试、unknown 不自动重发）；全量 **70/70**（63 + 7）。
+
 ## 未发布 — v0.3.0 第一步（project + handoff）
 
 - 新增 app `project`（项目空间）：`create/add-member/remove-member/add-task/remove-task/add-ref/remove-ref/list/show/rm`；数据 `data/project/{projects.json,seen.json,project.lock}`。成员/主人可见、创建者/主人可改；只存 task/kb/drop 原始 ID 引用，不复制内容、不扩大原权限；`project` 未读=成员可见的项目自身更新（`list` 清零、`show` 不清）。

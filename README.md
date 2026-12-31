@@ -25,6 +25,8 @@
 | `kb` | `knowledge` `share` `知识` | 共享知识：带来源与时间的公共事实/约定，`add/list/show/search/edit/rm`，可搜索、未读红点 |
 | `project` | `projects` `项目` | 项目空间（v0.3.0 第一步）：成员、任务/资料引用（只存 task/kb/drop 原始 ID）；成员/主人可见，创建者/主人可改；未读红点按项目自身更新 |
 | `handoff` | `handoffs` `交接` | 交接单（v0.3.0 第一步）：`draft/deliver/accept/return/withdraw/list/show`；已送达记录与任务归属同写 `board.json` 一次原子提交；`board.lock` 全程；只挂未读红点不叫醒 |
+| `watch` | `subscriptions` `订阅` | 事件订阅偏好（v0.3.0 第二步首轮）：`add task [--wake]`、`on/off`、`pause/resume`、`rm`；默认 `wake=false`；不产生未读 |
+| `notify` | `notifications` `通知` | 通知中心首轮（v0.3.0 第二步）：`list` / `show <wakeId>` / `sweep`；task blocked 合并、空闲时经 DSH 主会话唤醒、`notify list` 拉当前有效待办；不新增未读 |
 
 ## 项目空间与交接单（v0.3.0 第一步）
 
@@ -38,6 +40,18 @@
 - 未读：红点归原应用——`handoff` 红点=发给我的 `delivered` 且未过期、`seq` 大于游标的邀请；无筛选 `handoff list` 在锁内把游标推到 `max(旧值, 本次快照 handoffSeq)`，带 `--state` 不推进，`show` 不清；接手/退回不改红点归属规则（终态不再计入）。`project` 红点=我是成员且 `project.seq` 大于游标的项目（`project list` 清零）。`status` 汇总各 app，不重复计数；`serve` 只读。
 - 数据：草稿 `data/handoff/drafts.json`、未读游标 `data/handoff/seen.json`；已送达记录 `data/task/board.json` 的 `handoffs`（`handoffSeq` 独立计数，旧板缺字段时无损补默认值）。
 - 范围：这是 v0.3.0 第一步；`watch` / 通知合并（第二步）尚未实现。
+
+## 事件订阅与通知中心（v0.3.0 第二步，首轮）
+
+**`watch`（事件订阅）**：`add task [--wake]` / `list` / `on|off task` / `pause|resume task` / `rm task`；数据 `data/watch/subscriptions.json`（`watch.lock`）。首轮只接来源 `task`（任务阻塞）。**默认 `wake=false`**（只让 `notify` 能看到待办，不唤醒）；`--wake` 或 `watch on task` 才明确同意被唤醒；订阅本身不产生红点（未读仍由任务板管理）。
+
+**`notify`（通知中心首轮）**：`list` 拉取当前有效的 `task blocked` 待办（我是创建者或负责人，且已订阅 `task`）；**读取即确认**——把当前打开的唤醒标为 `read`，并把已展示阻塞的 episode 记入 `known`（已读不等于阻塞解除，解除仍回任务板操作）。`show <wakeId>` 只读看记录（本人或主人）；`sweep` 手动补查（`memo clock` 每 15 秒也会独立跑一次）。数据 `data/notify/state.json`，锁 `data/notify/notify.lock`。
+
+- **触发**：任务板写成功（`blocked`/`claim`/`assign`/`done`/`reopen`/`rm`，`board.lock` 已释放）后**立即评估**；不依赖 15 秒扫描。`memo clock` 的 tick 只做补查、清过期、更新打开唤醒、恢复明确未投递的记录和在空闲后补唤醒；clock 没跑时不承诺忙→闲的补唤醒（写后立即评估仍有效）。
+- **合并/去重**：同一账号同一来源最多**一个打开唤醒**（`claimed/enqueued/failed/unknown`）；打开期间新阻塞只更新 items，不新建唤醒（读时展示当前全部有效项，已解除的不出现）。`known` 按「任务 + 阻塞 episode」记：episode = 任务 history 末尾连续 `blocked` 段（中间允许 `handoff-accepted` 这类不改变 blocked 状态的动作）的第一条 `blocked` 下标；**同一阻塞重复上报不重醒**，**解除（reopen/done/assign）后再阻塞是新 episode，可再醒**；纯进度更新（assign/claim/编辑等不产生 blocked）不唤醒。
+- **忙闲**：只看目标 **DSH 主会话** 的 work-state：`state=working` 且 keys 含 `session:<账号锁定主会话>` 才算忙；`idle` 才算闲；缺失/过期/keys 不匹配一律 `unknown`（不唤醒，等补查）；不借用同账号其他会话的空闲状态。首轮唤醒只投 **DSH 主会话**（其它 transport 记为 unsupported，不会唤醒）。
+- **投递**：在 `notify.lock` 下原子领取 `wake-…` ID 并先落盘 `claimed` → **入队前复核**订阅意愿/有效项/忙闲 → 追加 dsh-collab `inbox.jsonl`（房间 `owner-to-<账号>`，`expected` 指向账号 DSH 主会话；与 memo 提醒同样的投递格式，**不写私聊记录、不产生 dm 未读**）→ 记 `enqueued`；唤醒文本含 wake ID 与 `notify list --as <账号>` 指引。**enqueued/unknown 不自动重发**；明确 `failed`（未入队）在补查时可重试；stale `claimed` 无入队证据转 `unknown`（保留诊断、不重发）。同一唤醒/事项在打开期间不会重复唤醒。
+- **边界**：首轮只接 `task blocked` + 一条 DSH 主会话路径（复用 dsh-collab inbox，不改 dsh-collab、不改游戏连接器）；游戏日志只作回放样本；`serve`/`status` 只读（`notify`/`watch` 不注册 `unread`）；一键关闭：`watch rm task` 或 `watch pause task`。
 
 ## Bridge 按需配置（不随仓库附带）
 
@@ -159,10 +173,10 @@ test/                node:test 隔离测试
 
 ```powershell
 npm test
-# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs test/project.test.mjs test/handoff.test.mjs
+# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs test/project.test.mjs test/handoff.test.mjs test/watch-notify.test.mjs
 ```
 
-当前 63 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6 + project 3 + handoff 8）。
+当前 70 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6 + project 3 + handoff 8 + watch-notify 7）。
 
 ## 版本与发布
 

@@ -1,0 +1,18 @@
+{
+  "id": "watch",
+  "title": "事件订阅",
+  "summary": "按来源订阅事件（首轮只接 task=任务受阻）：默认只亮红点（原应用管理），显式开启 wake 才允许通知唤醒；可暂停/退订；不产生未读",
+  "entry": "cli.mjs",
+  "default": false,
+  "aliases": [
+    "subscriptions",
+    "订阅",
+    "事件订阅"
+  ],
+  "help": [
+    "add <来源> [--wake]   订阅（来源目前只支持 task；默认 wake=false；加 --wake 明确同意被唤醒）",
+    "list   我的订阅（含 wake/paused）· on <来源> / off <来源>（开启/关闭唤醒）· pause <来源> / resume <来源> · rm <来源>",
+    "订阅本身不产生未读：任务板仍负责红点；只有订阅 wake=true、未被暂停且目标会话空闲时，notify 才可能投递唤醒（第一轮只接 DSH 主会话）",
+    "微信机器人和主人不用；数据 data/watch/subscriptions.json；--as 指定账号"
+  ]
+}

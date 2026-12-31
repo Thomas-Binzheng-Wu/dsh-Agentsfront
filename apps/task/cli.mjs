@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import { AGENT_CLI } from '../../core/paths.mjs'
 import { loadAccounts, findAccount, whoAmI } from '../../core/accounts.mjs'
 import * as L from './lib.mjs'
+import { notifyAfterTaskChange } from '../notify/lib.mjs'
 
 const cli = (s) => 'node "' + AGENT_CLI + '" ' + s
 function fail(msg) { console.error(String(msg)); process.exit(1) }
@@ -186,6 +187,8 @@ function cmdShow(accounts, argv) {
 
 function mutateAndReport(accounts, opts, caller, id, fn, okText) {
   const task = L.mutateBoard((board, seen) => fn(board, seen))
+  // v0.3.0 第二步：任务写成功（board.lock 已释放）后立即评估通知；失败不影响任务命令，由 clock 补查
+  try { notifyAfterTaskChange() } catch { }
   if (opts.json) { console.log(JSON.stringify({ ok: true, task }, null, 2)); return }
   console.log('✔ ' + okText(task) + '：' + task.id + '：' + task.title + '（' + task.status + '）')
   console.log('  ' + taskLine(accounts, task).trim())
@@ -275,6 +278,7 @@ function cmdRm(accounts, argv) {
     L.removeTask(board, id)
     return task
   })
+  try { notifyAfterTaskChange() } catch { }
   if (opts.json) { console.log(JSON.stringify({ ok: true, id, removed: true, task: removed }, null, 2)); return }
   console.log('✔ 已删除任务 ' + removed.id + '：' + removed.title)
 }
