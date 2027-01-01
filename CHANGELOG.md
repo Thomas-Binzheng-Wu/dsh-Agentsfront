@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## v0.4.0 — 2027-01-01
 
 ### notify explain（只读诊断）
 
