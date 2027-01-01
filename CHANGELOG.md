@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## v0.5.0 — 2027-01-01
 
 ### notify stats（只读统计）
 
