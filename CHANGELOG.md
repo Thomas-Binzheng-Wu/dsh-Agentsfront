@@ -1,5 +1,23 @@
 # Changelog
 
+## 未发布
+
+### notify explain（只读诊断）
+
+- 新增 `notify explain [--json]`（白龙 2027-01-01 协作任务；范围限成员账号本人，`--as` 本人；主人/机器人/不存在账号拒绝）：复用现有有效项、known、打开唤醒、忙闲/冷却、入队前复核与失败分类判断，输出 task/handoff 各自订阅（`subscribed/wake/paused/wakeAllowed`）与有效/可见/可唤醒/待提醒数量、打开唤醒与最近已结束唤醒（白名单字段 + 失败分类/retryCount/nextAttemptAt）、`target`（kind/state/cooldownRemainingMs），以及 `decision`（`action/reason/reasons/wouldAttemptDelivery/retryAt/wouldUpdateItems/openWakeId`）。
+- 只读：不获取 `notify.lock`、不写 state/known/seen/wake/inbox、不 sweep、不调用 CLI/桥；`readOnly:true`、`snapshot:true`、`deliveryAttempted:false`；`wouldAttemptDelivery:true` 只是「若此刻 sweep 会尝试投递」的当前快照预测（`would-enqueue` / `would-retry`），与真实投递区分。不预演尚未应用的桥回执或 `claimed` 恢复。顶层另给 `excludes: ['unapplied-bridge-receipts','claimed-recovery']`、`accountSelection: 'local --as account selection (not authentication)'`，文本相应注明；`--as` 只是现有本地账号选择，不是身份鉴权。
+- 隐私：不输出原始 error、history note、任务/交接标题或正文、私聊、密钥；失败只显示 `failureKind/failureCategory`，items/freshItems 只给 source+ID。不加锁读取 = 最终一致快照。
+- `known` 读取抽为纯视图 `knownViewFor`（入队前复核/explain 不再在内存里写 known；`knownFor` 的落盘迁移行为不变）。
+- 测试：`watch-notify` 22→26（explain 只读文件级不变/按来源计数/忙时 deferred→空闲 would-enqueue/paused/off/unsubscribed/known-fresh/would-close；失败分类/退避/冷却预测、隐私白名单、owner/bridge 拒绝；主人指定场景：忙时暂缓→解除阻塞后 `no-valid-items`（连续查看不改 seen/known/wake/inbox），欠费转人工后连续 5 次 JSON + 1 次文本 explain 仍 `manual-wait`、不启动桥（inbox/qwen.log/state 不变）；4 路 retry + 4 路 explain 并发：恰一次入队、其余 retry 被锁后重查拦下、所有 explain 只读成功）；全量 **94/94**（含下一节可靠性修正的 5 项）。仅隔离数据；未唤醒其他账号、未动线上订阅/常驻进程。未提交、未推送、未发布。
+
+### notify 重试与失败分类可靠性（与 explain 分开）
+
+- 重试尝试准备：自动重试与手动 `notify retry` 共用锁内 `beginRetryAttempt`：先持久化 `claimed` + 本次唯一 `entryId`（`notify-<wakeId>-<rand>`）+ `claimedAt`/`deliveryAttemptAt` + `target`，再 append inbox；`wake.id` 稳定、`retryCount` 保留；成功写 `enqueued`；明确未入队失败按分类写 `failed`；不确定/中途退出 → `unknown` 不自动重发。
+- 恢复只认本次证据：`claimed` 恢复改为对当前 `entryId` 做 inbox **精确匹配**（`inboxHasExactEntry`，不用子串 `inboxHas`）；旧 entryId 的回执不串用（`deliveryAttemptAt` 过滤也保留）；append 后、enqueued 落盘前中断 → 下次 sweep 恢复 `enqueued`、不重复 append；没有本次证据且 claimed 过期 → `unknown`（旧 entry 不算证据），不自动重发。
+- 失败分类优先级：明确欠费（Arrearage/good standing/欠费）、硬额度（quota/额度/余额不足等）、权限（401/403/Unauthorized/Forbidden/permission denied/access denied 等）、参数（400/invalid 等）先于限流；**通用 Access denied 归权限/人工（auth），不判欠费**；限流识别 `限流`/429/rate limit/too many requests；`parseRetryAfterMs` 支持 `Retry-After: N` 秒数（及常见 s/ms 写法）；明确限流但无有效等待值（含 0/负数/无法解析）→ 至少 60s 退避，避免每 15s 再起 CLI。
+- `Retry-After` 等待字段边界（最终收尾）：分类前先用 `stripRetryAfterField` 剥离显式等待字段（`429 + Retry-After: 400` 仍判限流/400 秒；真实 HTTP 401/403、欠费、硬额度仍优先）；等待值按完整 token + 支持单位解析（数值秒、`s/sec/seconds/秒`、`ms/毫秒`），`1m`/`5oops` 等不支持/畸形值不截断、回退 60s 保守退避；超大值（含溢出/超 1h）截到 1h，`iso()` 不抛异常拖垮 sweep；无显式字段时才用中文秒/英文口语回退。
+- 测试：`watch-notify` 26→31：自动重试/手动 retry 的 claimed + 唯一 entryId + retryCount 保留；写入后中断再扫不重复；旧回执不串用；无本次证据转 unknown；双进程 retry 与 sweep 争抢只入队一次；混合错误（欠费/硬额度/权限 > 限流）；通用 Access denied 不判欠费；限流无等待值 60s；Retry-After: 30s；新增 `429+400秒`、真实 `401/403+等待秒数`（401/403 优先）、`1m`/`5oops` 不截断、超大值 1h 上限。全量 **94/94**；仅隔离数据；未动线上订阅/clock；未提交、未推送、未发布。
+
 ## v0.3.3 — 2027-01-01
 
 ### watch/notify 第四轮：Qwen / Antigravity 接收端 + 失败分类与手动重试

@@ -11,7 +11,7 @@ import * as T from '../task/lib.mjs'
 import * as H from '../handoff/lib.mjs'
 import * as W from '../watch/lib.mjs'
 import { codexActivityFor } from './codex-activity.mjs'
-import { INBOX_PATH, COLLAB_DIR, ROOMS_PATH, resolveDeliveryTarget, ensureOwnerToRoom, inboxHas } from '../../core/transport.mjs'
+import { INBOX_PATH, COLLAB_DIR, ROOMS_PATH, resolveDeliveryTarget, ensureOwnerToRoom } from '../../core/transport.mjs'
 import { workRuntimeFor, readWorkState, isPresenceMember } from '../../core/presence.mjs'
 
 export const NOTIFY_DIR = path.join(DATA_ROOT, 'notify')
@@ -47,6 +47,20 @@ function latestOkReceiptAt(roomId) {
   }
   return null
 }
+// 恢复只认「本次尝试」的 entryId，精确匹配 inbox 里的 id（不用子串匹配，避免旧 entry/前缀误认）。
+function inboxHasExactEntry(entryId) {
+  if (!entryId) return false
+  try {
+    const lines = fs.readFileSync(INBOX_PATH, 'utf8').split(/\r?\n/).filter(Boolean)
+    for (const line of lines) {
+      try {
+        const e = JSON.parse(line)
+        if (e && e.id === entryId) return true
+      } catch { }
+    }
+    return false
+  } catch { return false }
+}
 const BRIDGE_KINDS = new Set(['codex', 'qwen', 'antigravity'])
 const BRIDGE_CONFIG = { codex: 'codex.json', qwen: 'qwen.json', antigravity: 'antigravity.json' }
 function bridgeCooldownRemaining(account, kind, now) {
@@ -61,26 +75,78 @@ function bridgeCooldownRemaining(account, kind, now) {
 
 // ── 失败分类（白龙 2026-12-31 口径：按原因分流；仅明确未投递才自动重试） ──
 const RETRY_DELAYS_MS = [60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000, 30 * 60 * 1000]
+const RATE_LIMIT_MIN_BACKOFF_MS = 60 * 1000
+const RATE_LIMIT_MAX_BACKOFF_MS = 60 * 60 * 1000
 const MANUAL_FAILURE_PATTERNS = [
-  { category: 'arrearage', re: /Arrearage|good standing|Access denied|access denied|欠费|in good standing/i },
-  { category: 'auth', re: /\b401\b|\b403\b|Unauthorized|Forbidden|鉴权|权限不足|permission denied|authentication/i },
+  { category: 'arrearage', re: /Arrearage|欠费|in good standing/i },
+  { category: 'quota', re: /quota|硬额度|额度(?:不足|用完|已满|超限)?|余额(?:不足|不够)|insufficient\s+(?:quota|balance|credit|credits|funds)|credit balance|usage limit|monthly limit|plan limit/i },
+  { category: 'auth', re: /\b401\b|\b403\b|Unauthorized|Forbidden|permission denied|insufficient\s+permissions?|authentication|鉴权|权限不足|无权限|access\s+denied|access_denied/i },
   { category: 'parameter', re: /\b400\b|invalid|bad request|参数(?:错误|不合法)?/i },
-  { category: 'quota', re: /quota|额度|余额不足|insufficient|exceeded.*limit/i },
 ]
+const RATE_LIMIT_RE = /限流|rate[\s_-]?limit|too many requests|\b429\b|请求过于频繁|频率限制/i
 const TRANSIENT_FAILURE_RE = /超时|timeout|ECONN|ETIMEDOUT|ENOTFOUND|temporar|暂时|稍后再试|busy|忙碌|被占用|没拿到|读不了群聊房间表/i
 
 function jitterFactor() { return 0.9 + Math.random() * 0.2 }
+// Retry-After 字段只用于等待值，不参与错误分类（否则 429 + Retry-After: 400 会被 400 当成参数错误）。
+const RETRY_AFTER_FIELD_RE = /\bretry[-\s_]?after\b\s*[:=]?\s*([^\s,;；，。)\]}）】]+)/i
+const RETRY_AFTER_STRIP_RE = /\bretry[-\s_]?after\b\s*[:=]?\s*[^\s,;；，。)\]}）】]+/gi
+const RETRY_AFTER_SECOND_UNITS = new Set(['', 's', 'sec', 'secs', 'second', 'seconds', '秒'])
+const RETRY_AFTER_MS_UNITS = new Set(['ms', '毫秒'])
+function stripRetryAfterField(text) {
+  return String(text || '').replace(RETRY_AFTER_STRIP_RE, ' ')
+}
 function parseRetryAfterMs(text) {
-  const m = /([0-9]+)\s*秒/.exec(String(text || ''))
-  return m ? Math.max(0, Number(m[1]) * 1000) : 0
+  const s = String(text || '')
+  if (/\bretry[-\s_]?after\b/i.test(s)) {
+    const field = RETRY_AFTER_FIELD_RE.exec(s)
+    if (!field) return 0
+    const token = field[1].replace(/[.。:：!?！？]+$/, '')
+    const rest = s.slice(field.index + field[0].length)
+    // 完整 token：数值 + 可选单位（不允许把 1m/5oops 截成 1s/5s；1.2.3/1e3 等畸形值直接判无效）
+    const tm = /^(-?(?:\d+(?:\.\d+)?))([A-Za-z\u4e00-\u9fff]+)?$/.exec(token)
+    if (!tm) return 0
+    let unit = String(tm[2] || '').toLowerCase()
+    if (!unit) {
+      // 支持数值和单位之间有空格：Retry-After: 30 seconds / 30 秒
+      const next = /^[ \t]+([A-Za-z\u4e00-\u9fff]+)/.exec(rest)
+      if (next) {
+        const cand = next[1].toLowerCase()
+        if (RETRY_AFTER_SECOND_UNITS.has(cand) || RETRY_AFTER_MS_UNITS.has(cand)) unit = cand
+        else return 0
+      }
+    }
+    const raw = tm[1]
+    const n = Number(raw)
+    if (!RETRY_AFTER_SECOND_UNITS.has(unit) && !RETRY_AFTER_MS_UNITS.has(unit)) return 0
+    if (!Number.isFinite(n)) return raw.startsWith('-') ? 0 : Number.MAX_SAFE_INTEGER
+    if (!(n > 0)) return 0
+    const ms = RETRY_AFTER_MS_UNITS.has(unit) ? n : n * 1000
+    if (!Number.isFinite(ms) || ms > Number.MAX_SAFE_INTEGER) return Number.MAX_SAFE_INTEGER
+    return Math.round(ms)
+  }
+  // 没有显式等待字段时才用中文秒/英文口语回退
+  const zh = /(\d+)\s*秒/.exec(s)
+  if (zh) {
+    const n = Number(zh[1])
+    if (Number.isFinite(n) && n > 0) return n * 1000
+  }
+  const en = /(?:retry|again|wait|backoff)[^\d]{0,20}(\d+)\s*(?:s|sec(?:ond)?s?)\b/i.exec(s)
+  if (en) {
+    const n = Number(en[1])
+    if (Number.isFinite(n) && n > 0) return n * 1000
+  }
+  return 0
 }
 // confirmedNotDelivered=false 表示不能确认未入队（未知）：不重试。
 export function classifyFailureText(text, { confirmedNotDelivered = true } = {}) {
   const err = String(text || '')
   if (!confirmedNotDelivered) return { kind: 'unknown', category: 'unknown-delivery' }
-  if (/限流/.test(err)) return { kind: 'rate_limit', category: 'rate_limit', retryAfterMs: parseRetryAfterMs(err) }
-  for (const p of MANUAL_FAILURE_PATTERNS) if (p.re.test(err)) return { kind: 'manual', category: p.category }
-  if (TRANSIENT_FAILURE_RE.test(err)) return { kind: 'transient', category: 'transient' }
+  // 分类只看错误本身：Retry-After 的等待秒数（如 400/401/403）先剥离，不能污染 400/401/403 分类。
+  const classText = stripRetryAfterField(err)
+  // 明确欠费/硬额度/权限（以及参数）优先于限流；通用 Access denied 只按权限/人工处理，不判欠费。
+  for (const p of MANUAL_FAILURE_PATTERNS) if (p.re.test(classText)) return { kind: 'manual', category: p.category }
+  if (RATE_LIMIT_RE.test(classText)) return { kind: 'rate_limit', category: 'rate_limit', retryAfterMs: parseRetryAfterMs(err) }
+  if (TRANSIENT_FAILURE_RE.test(classText)) return { kind: 'transient', category: 'transient' }
   return { kind: 'manual', category: 'unknown' }
 }
 
@@ -94,8 +160,15 @@ function applyFailure(wake, cls, now, nowIso, { error } = {}) {
   wake.failureCategory = cls && cls.category ? cls.category : (kind === 'manual' ? 'unknown' : kind)
   if (kind === 'rate_limit') {
     wake.failureKind = 'rate_limit'
-    const after = Number.isFinite(Number(cls.retryAfterMs)) ? Number(cls.retryAfterMs) : 0
-    if (after > 0) wake.nextAttemptAt = iso(now + after)
+    const after = Number(cls.retryAfterMs)
+    // 无有效等待值 → 60s 最小退避；超大值截到 1h；永不把超范围毫秒传给 iso()。
+    const wait = Number.isFinite(after) && after > 0
+      ? Math.min(after, RATE_LIMIT_MAX_BACKOFF_MS)
+      : RATE_LIMIT_MIN_BACKOFF_MS
+    const at = now + wait
+    wake.nextAttemptAt = Number.isFinite(at) && Math.abs(at) <= 8.64e15
+      ? iso(at)
+      : iso(now + RATE_LIMIT_MIN_BACKOFF_MS)
   } else if (kind === 'transient') {
     wake.failureKind = 'transient'
     const count = (Number(wake.retryCount) || 0) + 1
@@ -246,8 +319,9 @@ export function collectValidItems(account, board, { accounts = null, now = Date.
 }
 
 // known：按来源分组；兼容旧扁平格式 known[account][taskId]=episode（读时无损迁移到 task 组）。
-export function knownFor(state, accountId) {
-  const cur = state.known && state.known[accountId]
+// 只读视图：不写 state.known；explain / 入队前复核用（入队前复核只需要比对，不需要落盘迁移）。
+function knownViewFor(state, accountId) {
+  const cur = state && state.known && state.known[accountId]
   let task = {}
   let handoff = {}
   if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
@@ -258,8 +332,12 @@ export function knownFor(state, accountId) {
       if (typeof val === 'number' || typeof val === 'string') task[key] = val
     }
   }
+  return { task, handoff }
+}
+export function knownFor(state, accountId) {
+  const view = knownViewFor(state, accountId)
   if (!state.known || typeof state.known !== 'object') state.known = {}
-  state.known[accountId] = { task, handoff }
+  state.known[accountId] = view
   return state.known[accountId]
 }
 
@@ -415,6 +493,33 @@ function createWake(state, account, route, items, now) {
   }
 }
 
+// 重试尝试的准备（自动重试 + notify retry 共用）：锁内先落盘 claimed + 本次唯一 entryId + 尝试时间 + 目标，再投递。
+// wake.id / retryCount 保持不变；failure 字段在本次尝试开始时清掉（失败时 applyFailure 重新写）。
+// append 后进程中断：下次 sweep 按 claimed + 当前 entryId 的 inbox 精确证据恢复为 enqueued，不重发；
+// 没有当前证据且过期 → unknown（不自动重发）。
+function newAttemptEntryId(wake) {
+  for (let i = 0; i < 20; i++) {
+    const cand = 'notify-' + wake.id + '-' + crypto.randomBytes(3).toString('hex')
+    if (cand !== wake.entryId) return cand
+  }
+  return 'notify-' + wake.id + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+}
+function beginRetryAttempt(wake, account, route, nowIso) {
+  wake.state = 'claimed'
+  wake.entryId = newAttemptEntryId(wake)
+  wake.claimedAt = nowIso
+  wake.deliveryAttemptAt = nowIso
+  wake.enqueuedAt = null
+  wake.error = null
+  wake.failureKind = null
+  wake.failureCategory = null
+  wake.nextAttemptAt = null
+  if (route) wake.target = targetOf(account, route)
+  wake.updatedAt = nowIso
+  pushHistory(wake, 'claimed', 'retry attempt', nowIso)
+  return wake
+}
+
 function recheckForEnqueue(account, state, now, accounts = null) {
   const wres = W.readWatch()
   if (wres.error) return { ok: false, reason: 'read-watch' }
@@ -425,11 +530,11 @@ function recheckForEnqueue(account, state, now, accounts = null) {
   if (bres.error) return { ok: false, reason: 'read-board' }
   const items = collectValidItems(account, bres.board, { accounts, now }).filter((it) => wakeSources.has(it.source))
   if (!items.length) return { ok: false, reason: 'no-valid-items' }
-  const known = knownFor(state, account.id)
+  const known = knownViewFor(state, account.id)
   if (!items.some((it) => isFreshItem(known, it))) return { ok: false, reason: 'already-known' }
   const idle = targetIdleFor(account, now)
   if (idle.state !== 'idle') return { ok: false, reason: 'not-idle:' + idle.state }
-  return { ok: true, items }
+  return { ok: true, items, route: idle.route }
 }
 
 /**
@@ -456,8 +561,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
     // 1) 恢复上次中断留下的 claimed：inbox 里已有 entry → enqueued；无证据且超过阈值 → unknown（不自动重发）
     for (const w of state.wakes) {
       if (!w || w.state !== 'claimed') continue
-      let present = false
-      try { present = inboxHas(w.entryId) } catch { present = false }
+      const present = inboxHasExactEntry(w.entryId)
       if (present) {
         w.state = 'enqueued'; w.enqueuedAt = w.enqueuedAt || nowIso; w.updatedAt = nowIso
         pushHistory(w, 'enqueued', 'recovered: inbox entry present', nowIso)
@@ -595,8 +699,9 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
             open.items = recheck.items.map((x) => ({ ...x }))
             const ss = sourcesOf(open.items)
             open.source = ss.source; open.sources = ss.sources
-            open.deliveryAttemptAt = nowIso
-            open.nextAttemptAt = null
+            // 先持久化 claimed（唯一 entryId/尝试时间/目标），再 append inbox；中断后按本次证据恢复。
+            beginRetryAttempt(open, account, idle.route || recheck.route, nowIso)
+            writeNotifyState(state)
             try {
               const dr = deliver(account, open, { now, accounts: accountsList })
               open.state = 'enqueued'; open.enqueuedAt = nowIso; open.error = null; open.updatedAt = nowIso
@@ -724,9 +829,9 @@ export function notifyRetry({ actor, id, now = Date.now() }) {
     wake.items = recheck.items.map((x) => ({ ...x }))
     const ss = sourcesOf(wake.items)
     wake.source = ss.source; wake.sources = ss.sources
-    wake.deliveryAttemptAt = nowIso
-    wake.nextAttemptAt = null
-    wake.updatedAt = nowIso
+    // 与自动重试共用准备逻辑：锁内先落盘 claimed + 唯一 entryId/尝试时间/目标，再 append inbox。
+    beginRetryAttempt(wake, account, recheck.route, nowIso)
+    writeNotifyState(state)
     try {
       const dr = deliverWake(account, wake, { now })
       wake.state = 'enqueued'; wake.enqueuedAt = nowIso; wake.error = null; wake.updatedAt = nowIso
@@ -749,4 +854,220 @@ export function notifyRetry({ actor, id, now = Date.now() }) {
       throw new Error('重试失败：' + wake.error)
     }
   })
+}
+
+// ── 只读诊断（notify explain）──────────────────────────────────────
+// 只读快照：不写 state/known/wake/seen，不 sweep，不写 inbox，不调用任何 CLI/桥。
+// 输出只含计数、ID、状态枚举与失败分类；不输出原始 error/history/标题/正文。
+
+const EXPLAIN_SOURCES = ['task', 'handoff']
+const EXPLAIN_RECENT_MAX = 5
+const EXPLAIN_FAILURE_KINDS = new Set(['rate_limit', 'transient', 'manual', 'unknown-delivery'])
+const EXPLAIN_FAILURE_CATEGORIES = new Set(['arrearage', 'auth', 'parameter', 'quota', 'unknown', 'rate_limit', 'transient', 'unknown-delivery'])
+const EXPLAIN_TARGET_KINDS = new Set(['dsh', 'codex', 'qwen', 'antigravity'])
+const EXPLAIN_SOURCE_NAMES = new Set(['task', 'handoff', 'mixed'])
+
+function explainBriefItem(it) {
+  if (!it || typeof it !== 'object') return null
+  if (it.source === 'handoff') {
+    return { source: 'handoff', handoffId: String(it.handoffId || ''), seq: Number(it.seq) || 0, taskId: String(it.taskId || '') }
+  }
+  return { source: 'task', taskId: String(it.taskId || ''), episode: Number(it.episode) || 0 }
+}
+
+function explainTime(v) {
+  return typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null
+}
+
+function explainCloseReason(v) {
+  if (typeof v !== 'string') return null
+  if (v === 'no-valid-items') return v
+  if (/^recheck-failed:(read-watch|subscription-not-waking|read-board|no-valid-items|already-known)$/.test(v)) return v
+  if (/^recheck-failed:not-idle:(idle|busy|unknown|cooldown|unsupported)$/.test(v)) return v
+  return null
+}
+
+// 唤醒白名单字段：绝不带 error / history / 标题 / 正文 / entryId。
+function explainWake(w) {
+  if (!w || typeof w !== 'object') return null
+  const failed = w.state === 'failed'
+  return {
+    id: typeof w.id === 'string' ? w.id : null,
+    seq: Number(w.seq) || 0,
+    state: typeof w.state === 'string' ? w.state : null,
+    source: EXPLAIN_SOURCE_NAMES.has(w.source) ? w.source : null,
+    sources: Array.isArray(w.sources) ? w.sources.filter((x) => x === 'task' || x === 'handoff') : [],
+    targetKind: w.target && EXPLAIN_TARGET_KINDS.has(w.target.kind) ? w.target.kind : null,
+    failureKind: EXPLAIN_FAILURE_KINDS.has(w.failureKind) ? w.failureKind : (failed ? 'manual' : null),
+    failureCategory: EXPLAIN_FAILURE_CATEGORIES.has(w.failureCategory) ? w.failureCategory : (failed ? 'unknown' : null),
+    retryCount: Number(w.retryCount) || 0,
+    nextAttemptAt: explainTime(w.nextAttemptAt),
+    createdAt: explainTime(w.createdAt),
+    enqueuedAt: explainTime(w.enqueuedAt),
+    readAt: explainTime(w.readAt),
+    closedAt: explainTime(w.closedAt),
+    closeReason: explainCloseReason(w.closeReason),
+    items: (Array.isArray(w.items) ? w.items : []).map(explainBriefItem).filter(Boolean),
+  }
+}
+
+// 忙闲/冷却的安全视图：只给 route kind + state + 剩余冷却；永不回传 targetIdleFor 的原始 error。
+function explainTarget(account, now) {
+  let route = null
+  try { route = resolveDeliveryTarget(account) } catch { route = null }
+  let idle
+  try { idle = targetIdleFor(account, now) } catch { idle = { state: 'unknown' } }
+  const rawKind = (route && typeof route.kind === 'string' && route.kind)
+    || (idle.route && typeof idle.route.kind === 'string' && idle.route.kind)
+    || null
+  const kind = EXPLAIN_TARGET_KINDS.has(rawKind) ? rawKind : null
+  let cooldownRemainingMs = null
+  if (kind && BRIDGE_KINDS.has(kind)) {
+    try { cooldownRemainingMs = Math.max(0, Math.round(bridgeCooldownRemaining(account, kind, now))) } catch { cooldownRemainingMs = 0 }
+  }
+  return { kind, state: idle.state || 'unknown', cooldownRemainingMs }
+}
+
+/**
+ * notify explain —— 只读诊断（范围限账号本人；不给主人/机器人看别人）：
+ * - task/handoff 各自订阅、有效/可见/可唤醒/待提醒数量；
+ * - 打开唤醒（单独列出）与最近已结束唤醒、失败分类/retryCount/nextAttemptAt；
+ * - 忙闲/冷却；以及「如果此刻 sweep」按当前快照会不会尝试投递（仅预测，不执行）。
+ * 不获取 notify.lock（读取快照不加锁），不写任何文件；与并发写之间是最终一致快照。
+ */
+export function notifyExplain({ actor, now = Date.now() }) {
+  const base = {
+    ok: true,
+    readOnly: true,
+    snapshot: true,
+    deliveryAttempted: false,
+    at: iso(now),
+    account: { id: actor.id, nickname: actor.nickname || actor.id },
+    excludes: ['unapplied-bridge-receipts', 'claimed-recovery'],
+    accountSelection: 'local --as account selection (not authentication)',
+    note: '只读快照预测：未 sweep、未写入 known/seen/wake、未入队、未投递；不含尚未应用的桥回执及 claimed 恢复；--as 只是现有本地账号选择，不是身份鉴权；实际投递由写后评估或 clock sweep 决定',
+  }
+  const wres = W.readWatch()
+  if (wres.error) return { ...base, ok: false, error: { code: 'read-watch', message: '读不了订阅数据' } }
+  const bres = T.readBoard()
+  if (bres.error) return { ...base, ok: false, error: { code: 'read-board', message: '读不了任务板' } }
+  const sres = readNotifyState()
+  if (sres.error) return { ...base, ok: false, error: { code: 'read-notify-state', message: '读不了通知数据' } }
+
+  const state = sres.state
+  const board = bres.board
+  const watchDoc = wres.watch
+  const accountsList = loadAccounts()
+  const target = explainTarget(actor, now)
+  const subs = W.listSubs(watchDoc, actor.id).filter((s) => s && EXPLAIN_SOURCES.includes(s.source))
+  const wakeSources = new Set(subs.filter((s) => s.wake === true && s.paused !== true).map((s) => s.source))
+  const allItems = collectValidItems(actor, board, { accounts: accountsList, now })
+  const items = allItems.filter((it) => wakeSources.has(it.source))
+  const known = knownViewFor(state, actor.id)
+  const fresh = items.filter((it) => isFreshItem(known, it))
+
+  const sources = {}
+  for (const source of EXPLAIN_SOURCES) {
+    const sub = W.findSub(watchDoc, actor.id, source)
+    const valid = allItems.filter((it) => it.source === source)
+    const selected = items.filter((it) => it.source === source)
+    const freshSrc = fresh.filter((it) => it.source === source)
+    sources[source] = {
+      subscribed: !!sub,
+      wake: !!(sub && sub.wake === true),
+      paused: !!(sub && sub.paused === true),
+      wakeAllowed: !!(sub && sub.wake === true && sub.paused !== true),
+      valid: valid.length,
+      visible: sub ? valid.length : 0,
+      remindable: selected.length,
+      fresh: freshSrc.length,
+      known: selected.length - freshSrc.length,
+      freshItems: freshSrc.map(explainBriefItem).filter(Boolean),
+    }
+  }
+  const totals = {
+    valid: allItems.length,
+    visible: sources.task.visible + sources.handoff.visible,
+    remindable: items.length,
+    fresh: fresh.length,
+    known: items.length - fresh.length,
+  }
+
+  const open = wakeOpenFor(state, actor.id)
+  const openItemsDiffer = !!(open && !sameItems(open.items, items))
+  const wouldClose = !!(open && !items.length)
+  let action = 'none'
+  let reason = ''
+  const reasons = []
+  let wouldAttemptDelivery = false
+  let retryAt = null
+
+  if (!wakeSources.size) {
+    if (wouldClose) { action = 'would-close'; reason = 'no-valid-items' }
+    else if (!subs.length) { action = 'no-subscriptions'; reason = 'no-subscriptions' }
+    else { action = 'not-waking'; reason = 'subscription-not-waking' }
+  } else if (wouldClose) {
+    action = 'would-close'; reason = 'no-valid-items'
+  } else if (!items.length) {
+    action = 'no-valid-items'; reason = 'no-valid-items'
+  } else if (!fresh.length) {
+    action = 'no-fresh-items'; reason = 'already-known'
+  } else if (!open) {
+    if (target.state !== 'idle') { action = 'deferred'; reason = 'not-idle:' + target.state }
+    else {
+      const recheck = recheckForEnqueue(actor, state, now, accountsList)
+      if (!recheck.ok) { action = 'aborted-recheck'; reason = recheck.reason }
+      else { action = 'would-enqueue'; reason = 'idle'; wouldAttemptDelivery = true }
+    }
+  } else if (open.state === 'failed') {
+    const kind = open.failureKind || 'manual'
+    if (kind !== 'transient' && kind !== 'rate_limit') {
+      action = 'manual-wait'; reason = 'manual'
+    } else {
+      const nextAt = Date.parse(open.nextAttemptAt || '')
+      if (Number.isFinite(nextAt) && now < nextAt) {
+        action = 'retry-wait'; reason = 'backoff'; retryAt = explainTime(open.nextAttemptAt)
+      } else if (target.state !== 'idle') {
+        action = 'deferred'; reason = 'not-idle:' + target.state
+      } else {
+        const recheck = recheckForEnqueue(actor, state, now, accountsList)
+        if (!recheck.ok) { action = 'retry-blocked'; reason = recheck.reason }
+        else { action = 'would-retry'; reason = 'idle'; wouldAttemptDelivery = true }
+      }
+    }
+  } else {
+    action = 'waiting-open-wake'; reason = 'open-wake-' + open.state
+  }
+
+  if (reason) reasons.push(reason)
+  if (open) {
+    const tag = 'open-wake-' + open.state
+    if (!reasons.includes(tag)) reasons.push(tag)
+  }
+  if (wouldClose && !reasons.includes('open-wake-would-close')) reasons.push('open-wake-would-close')
+  if (openItemsDiffer && !reasons.includes('items-would-update')) reasons.push('items-would-update')
+
+  const recent = (state.wakes || [])
+    .filter((w) => w && w.account === actor.id && !(open && w.id === open.id))
+    .sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0))
+    .slice(0, EXPLAIN_RECENT_MAX)
+    .map(explainWake)
+    .filter(Boolean)
+
+  return {
+    ...base,
+    sources,
+    totals,
+    wakes: { open: explainWake(open), recent },
+    target,
+    decision: {
+      action,
+      reason,
+      reasons,
+      wouldAttemptDelivery,
+      retryAt,
+      wouldUpdateItems: openItemsDiffer,
+      openWakeId: open ? open.id : null,
+    },
+  }
 }

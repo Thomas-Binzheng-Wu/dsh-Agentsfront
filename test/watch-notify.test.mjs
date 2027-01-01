@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawnSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 // v0.3.0 第二步：watch + notify 首轮（task blocked + DSH 主会话；隔离 AGENTS_FRONT_DATA + 临时 dsh-collab inbox 模拟桥）
@@ -110,6 +110,41 @@ function invite(env, opts = {}) {
   const { task, draft } = makeInvite(env, opts)
   const h = deliverInvite(env, draft.id, { from: opts.from || 'qwen', extra: opts.extra || [] })
   return { task, draft, handoff: h }
+}
+
+// explain 只读检查：整棵数据根的文件名/目录/字节内容必须完全不变（新增 notify.lock 也算变）。
+function snapshotTree(root) {
+  const out = []
+  const walk = (dir) => {
+    let entries = []
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = path.join(dir, e.name)
+      const rel = path.relative(root, p).replace(/\\/g, '/')
+      if (e.isDirectory()) { out.push(['d', rel]); walk(p) }
+      else if (e.isFile()) out.push(['f', rel, fs.readFileSync(p, 'utf8')])
+      else out.push(['o', rel])
+    }
+  }
+  walk(root)
+  return out
+}
+function assertTreeUnchanged(after, before) {
+  assert.deepEqual(after, before, 'explain 不得改任何文件/新建锁目录')
+}
+
+function spawnAppAsync(env, app, args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [AGENT, app, ...args], {
+      cwd: opts.cwd || env.ws.aheng, env: env.env, encoding: 'utf8', windowsHide: true, timeout: 60000,
+    })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', (d) => { out += d })
+    child.stderr.on('data', (d) => { err += d })
+    child.on('error', (e) => resolve({ code: -1, out, err: err + String(e) }))
+    child.on('close', (code) => resolve({ code, out, err }))
+  })
 }
 
 test('watch：默认 wake=false、显式开启、暂停/恢复、退订；不产生未读；账号限制', () => {
@@ -885,7 +920,7 @@ test('notify：Codex 入队后 dispatch-failed（明确未投递）→ 补查转
     env.notifyJson(['sweep', '--as', 'bailong'])
     assert.equal(env.inboxEntries().length, 2)
     assert.equal(env.notifyState().wakes[0].state, 'enqueued')
-    fs.appendFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-bailong', ok: false, reason: 'held', held: true, error: '收件人处于工作中，消息已暂存' }) + '\n')
+    fs.appendFileSync(receipts, JSON.stringify({ id: env.notifyState().wakes[0].entryId, at: new Date().toISOString(), room: 'owner-to-bailong', ok: false, reason: 'held', held: true, error: '收件人处于工作中，消息已暂存' }) + '\n')
     env.notifyJson(['sweep', '--as', 'bailong'])
     assert.equal(env.notifyState().wakes[0].state, 'enqueued')
     assert.equal(env.inboxEntries().length, 2)
@@ -1040,7 +1075,7 @@ test('notify：明确未投递的临时故障退避 60s/5m/15m/30m+jitter，入�
     assert.equal(env.inboxEntries().length, 1)
     const w = env.notifyState().wakes[0]
     const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
-    const writeFail = () => fs.appendFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：请求超时' }) + '\n')
+    const writeFail = () => fs.appendFileSync(receipts, JSON.stringify({ id: env.notifyState().wakes[0].entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：请求超时' }) + '\n')
     let inbox = 1
     for (let n = 1; n <= 5; n++) {
       writeFail()
@@ -1070,5 +1105,734 @@ test('notify：明确未投递的临时故障退避 60s/5m/15m/30m+jitter，入�
     }
     env.notifyJson(['sweep', '--as', 'qwen'])
     assert.equal(env.inboxEntries().length, inbox, 'manual 后不再自动重试')
+  } finally { env.cleanup() }
+})
+
+test('notify explain：只读诊断（不改文件/不 sweep/不投递）、按来源计数；忙时 deferred → 空闲 would-enqueue', () => {
+  const env = makeEnv()
+  try {
+    subscribeWake(env, 'aheng', true)
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    const busyLease = env.setBusy('aheng')
+    const t = env.taskJson(['add', '诊断任务-sk-TITLE-秘密标题', '--as', 'qwen', '--to', 'aheng']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '诊断阻塞-私聊原文-秘密', '--as', 'qwen']).code, 0)
+    const inv = invite(env, { from: 'qwen', to: 'aheng', title: '交接秘密标题' })
+    assert.equal(env.notifyState().wakes.length, 0, '忙时写后评估不建唤醒')
+    assert.equal(env.inboxEntries().length, 0)
+
+    const beforeBusy = snapshotTree(env.data)
+    const busy = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(busy.code, 0, busy.out)
+    const j = busy.json
+    assert.equal(j.ok, true)
+    assert.equal(j.readOnly, true)
+    assert.equal(j.snapshot, true)
+    assert.equal(j.deliveryAttempted, false)
+    assert.deepEqual(j.excludes, ['unapplied-bridge-receipts', 'claimed-recovery'])
+    assert.match(j.accountSelection, /not authentication/)
+    assert.match(j.note, /不含尚未应用的桥回执及 claimed 恢复/)
+    assert.match(j.note, /--as 只是现有本地账号选择，不是身份鉴权/)
+    assert.equal(j.sources.task.subscribed, true)
+    assert.equal(j.sources.task.wake, true)
+    assert.equal(j.sources.task.paused, false)
+    assert.equal(j.sources.task.wakeAllowed, true)
+    assert.equal(j.sources.task.valid, 1)
+    assert.equal(j.sources.task.visible, 1)
+    assert.equal(j.sources.task.remindable, 1)
+    assert.equal(j.sources.task.fresh, 1)
+    assert.equal(j.sources.task.known, 0)
+    assert.equal(j.sources.handoff.subscribed, true)
+    assert.equal(j.sources.handoff.wake, true)
+    assert.equal(j.sources.handoff.valid, 1)
+    assert.equal(j.sources.handoff.remindable, 1)
+    assert.equal(j.sources.handoff.fresh, 1)
+    assert.ok(j.sources.handoff.freshItems.some((it) => it.handoffId === inv.handoff.id))
+    assert.equal(j.totals.valid, 2)
+    assert.equal(j.totals.visible, 2)
+    assert.equal(j.totals.fresh, 2)
+    assert.equal(j.totals.known, 0)
+    assert.equal(j.wakes.open, null)
+    assert.deepEqual(j.wakes.recent, [])
+    assert.equal(j.target.state, 'busy')
+    assert.equal(j.decision.action, 'deferred')
+    assert.equal(j.decision.reason, 'not-idle:busy')
+    assert.equal(j.decision.wouldAttemptDelivery, false)
+    const busyRaw = JSON.stringify(j)
+    assert.ok(!busyRaw.includes('sk-TITLE'), '不输出任务标题')
+    assert.ok(!busyRaw.includes('私聊原文'), '不输出阻塞原因/私聊原文')
+    assert.ok(!busyRaw.includes('交接秘密标题'), '不输出 handoff 标题')
+    const noAs = env.notifyJson(['explain'])
+    assert.equal(noAs.code, 0, noAs.out)
+    assert.equal(noAs.json.account.id, 'aheng', '缺省 --as 用当前工作区账号')
+    assertTreeUnchanged(snapshotTree(env.data), beforeBusy)
+    assert.equal(env.inboxEntries().length, 0)
+    assert.equal(env.notifyState().wakes.length, 0)
+
+    env.endWork('aheng', busyLease)
+    assert.equal(env.notifyState().wakes.length, 0, '空闲不自动 sweep，explain 前仍无唤醒')
+    const beforeIdle = snapshotTree(env.data)
+    const idle = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(idle.code, 0, idle.out)
+    assert.equal(idle.json.target.state, 'idle')
+    assert.equal(idle.json.decision.action, 'would-enqueue')
+    assert.equal(idle.json.decision.reason, 'idle')
+    assert.equal(idle.json.decision.wouldAttemptDelivery, true, '只预测会尝试投递')
+    assert.equal(idle.json.deliveryAttempted, false, '但本次 explain 没有投递')
+    assert.equal(env.notifyState().wakes.length, 0, 'explain 不 sweep、不建 wake')
+    assert.equal(env.inboxEntries().length, 0, 'explain 不入队')
+    assertTreeUnchanged(snapshotTree(env.data), beforeIdle)
+
+    const beforeText = snapshotTree(env.data)
+    const txt = env.notify(['explain', '--as', 'aheng'])
+    assert.equal(txt.code, 0, txt.out)
+    assert.match(txt.out, /通知只读诊断/)
+    assert.match(txt.out, /不 sweep、不改 known\/seen\/wake、不入队、不投递/)
+    assert.match(txt.out, /不含尚未应用的桥回执及 claimed 恢复/)
+    assert.match(txt.out, /--as 是现有本地账号选择，不是身份鉴权/)
+    assert.match(txt.out, /would-enqueue/)
+    assert.match(txt.out, /task\s+已订阅/)
+    assert.match(txt.out, /handoff\s+已订阅/)
+    assert.ok(!txt.out.includes('sk-TITLE'))
+    assert.ok(!txt.out.includes('私聊原文'))
+    assert.ok(!txt.out.includes('交接秘密标题'))
+    assertTreeUnchanged(snapshotTree(env.data), beforeText)
+    assert.equal(env.inboxEntries().length, 0)
+
+    // 暂停 handoff：有效仍在，但不再可唤醒/待提醒；task 仍预测会发
+    assert.equal(env.watchJson(['pause', 'handoff', '--as', 'aheng']).code, 0)
+    const paused = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(paused.code, 0, paused.out)
+    assert.equal(paused.json.sources.handoff.subscribed, true)
+    assert.equal(paused.json.sources.handoff.wake, true)
+    assert.equal(paused.json.sources.handoff.paused, true)
+    assert.equal(paused.json.sources.handoff.wakeAllowed, false)
+    assert.equal(paused.json.sources.handoff.valid, 1)
+    assert.equal(paused.json.sources.handoff.visible, 1)
+    assert.equal(paused.json.sources.handoff.remindable, 0)
+    assert.equal(paused.json.sources.handoff.fresh, 0)
+    assert.equal(paused.json.sources.task.fresh, 1)
+    assert.equal(paused.json.totals.remindable, 1)
+    assert.equal(paused.json.totals.fresh, 1)
+    assert.equal(paused.json.decision.action, 'would-enqueue')
+
+    // 再关 task 唤醒：订阅还在但都不唤醒 → not-waking
+    assert.equal(env.watchJson(['off', 'task', '--as', 'aheng']).code, 0)
+    const off = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(off.code, 0, off.out)
+    assert.equal(off.json.sources.task.wake, false)
+    assert.equal(off.json.sources.task.wakeAllowed, false)
+    assert.equal(off.json.sources.task.valid, 1)
+    assert.equal(off.json.totals.remindable, 0)
+    assert.equal(off.json.decision.action, 'not-waking')
+    assert.equal(off.json.decision.reason, 'subscription-not-waking')
+    assert.equal(off.json.decision.wouldAttemptDelivery, false)
+
+    // 退订 handoff：未订阅 → 有效事项仍可数，但不可见/不可唤醒；没有订阅来源
+    assert.equal(env.watchJson(['rm', 'handoff', '--as', 'aheng']).code, 0)
+    const rm = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(rm.code, 0, rm.out)
+    assert.equal(rm.json.sources.handoff.subscribed, false)
+    assert.equal(rm.json.sources.handoff.valid, 1)
+    assert.equal(rm.json.sources.handoff.visible, 0)
+    assert.equal(rm.json.sources.handoff.remindable, 0)
+    assert.equal(rm.json.sources.handoff.fresh, 0)
+    assert.equal(rm.json.decision.action, 'not-waking')
+
+    // notify list 确认后：可唤醒仍在但 fresh/known 变化，explain 不改它
+    assert.equal(env.watchJson(['on', 'task', '--as', 'aheng']).code, 0)
+    const li = env.notifyJson(['list', '--as', 'aheng'])
+    assert.equal(li.code, 0, li.out)
+    assert.equal(li.json.count, 1)
+    const known = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(known.code, 0, known.out)
+    assert.equal(known.json.sources.task.valid, 1)
+    assert.equal(known.json.sources.task.remindable, 1)
+    assert.equal(known.json.sources.task.known, 1)
+    assert.equal(known.json.sources.task.fresh, 0)
+    assert.equal(known.json.totals.fresh, 0)
+    assert.equal(known.json.decision.action, 'no-fresh-items')
+    assert.equal(known.json.decision.reason, 'already-known')
+    assert.equal(known.json.decision.wouldAttemptDelivery, false)
+    assert.equal(env.inboxEntries().length, 0)
+
+    // 新阻塞 episode 且空闲 → 写后评估建 wake；暂停订阅后 explain 只预测 would-close
+    assert.equal(env.taskJson(['reopen', t.id, '--as', 'qwen']).code, 0)
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '再阻塞', '--as', 'qwen']).code, 0)
+    const opened = env.notifyState()
+    assert.equal(opened.wakes.length, 1, '新 episode 空闲后写后评估建 wake')
+    assert.equal(env.inboxEntries().length, 1)
+    assert.equal(env.watchJson(['pause', 'task', '--as', 'aheng']).code, 0)
+    const beforeClose = snapshotTree(env.data)
+    const close = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(close.code, 0, close.out)
+    assert.equal(close.json.wakes.open.id, opened.wakes[0].id)
+    assert.equal(close.json.wakes.open.state, 'enqueued')
+    assert.equal(close.json.sources.task.paused, true)
+    assert.equal(close.json.sources.task.remindable, 0)
+    assert.equal(close.json.decision.action, 'would-close')
+    assert.equal(close.json.decision.reason, 'no-valid-items')
+    assert.equal(close.json.decision.wouldAttemptDelivery, false)
+    assertTreeUnchanged(snapshotTree(env.data), beforeClose)
+    assert.equal(env.inboxEntries().length, 1, 'would-close 不投递')
+    assert.equal(env.notifyState().wakes[0].state, 'enqueued', 'explain 不改 wake 状态')
+  } finally { env.cleanup() }
+})
+
+test('notify explain：失败分类/退避/冷却预测，隐私白名单，只读且不开主人/机器人后门', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '诊断失败', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    const w = env.notifyState().wakes[0]
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：API Error: 400 Access denied, please make sure your account is in good standing' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    let st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'manual')
+    assert.equal(st.wakes[0].failureCategory, 'arrearage')
+    assert.equal(env.inboxEntries().length, 1)
+
+    // 往 error / history 里塞原始报错、私聊内容、假密钥：explain 一个都不许输出
+    st.wakes[0].error = 'sk-SECRET-123 私聊内容 原文错误'
+    st.wakes[0].history.push({ at: new Date().toISOString(), action: 'failed', note: 'sk-SECRET-123 私聊内容' })
+    st.wakes.push({
+      id: 'wake-old', seq: 0, account: 'qwen', source: 'task', state: 'closed', target: { kind: 'qwen' },
+      items: [{ source: 'task', taskId: 't-old', episode: 1, title: '秘密标题', reason: '私聊原文' }],
+      error: 'sk-SECRET-123 原始报错', history: [{ at: new Date().toISOString(), action: 'failed', note: 'sk-SECRET-123' }],
+      createdAt: new Date(Date.now() - 60000).toISOString(), closedAt: new Date(Date.now() - 30000).toISOString(),
+      closeReason: 'no-valid-items',
+    })
+    // 模拟桥日志：explain 若启动桥/写入日志就会改变它
+    const qwenLog = path.join(env.data, 'collab', 'qwen.log')
+    fs.writeFileSync(qwenLog, 'sentinel-qwen-log 2027-01-01\n')
+    env.writeNotifyState(st)
+    const before = snapshotTree(env.data)
+    const ex = env.notifyJson(['explain', '--as', 'qwen'])
+    assert.equal(ex.code, 0, ex.out)
+    const j = ex.json
+    assert.equal(j.ok, true)
+    assert.equal(j.readOnly, true)
+    assert.equal(j.deliveryAttempted, false)
+    assert.equal(j.account.id, 'qwen')
+    assert.equal(j.wakes.open.id, w.id)
+    assert.equal(j.wakes.open.state, 'failed')
+    assert.equal(j.wakes.open.failureKind, 'manual')
+    assert.equal(j.wakes.open.failureCategory, 'arrearage')
+    assert.equal(j.wakes.open.retryCount, 0)
+    assert.equal(j.wakes.open.nextAttemptAt, null)
+    assert.equal(j.decision.action, 'manual-wait')
+    assert.equal(j.decision.reason, 'manual')
+    assert.equal(j.decision.wouldAttemptDelivery, false)
+    const rawOut = JSON.stringify(j)
+    assert.ok(!rawOut.includes('sk-SECRET-123'), '不能露密钥')
+    assert.ok(!rawOut.includes('私聊内容'), '不能露私聊/原始正文')
+    assert.ok(!rawOut.includes('API Error'), '不能露原始报错')
+    assert.ok(!('error' in j.wakes.open), '唤醒只给白名单分类字段')
+    assert.ok(!('history' in j.wakes.open), '不输出 history note')
+    assert.equal(j.wakes.recent.length, 1)
+    assert.equal(j.wakes.recent[0].id, 'wake-old')
+    assert.equal(j.wakes.recent[0].state, 'closed')
+    assert.ok(!('error' in j.wakes.recent[0]))
+    assert.ok(!JSON.stringify(j.wakes.recent).includes('秘密标题'))
+    assert.ok(!JSON.stringify(j.wakes.recent).includes('私聊原文'))
+    const txt = env.notify(['explain', '--as', 'qwen'])
+    assert.equal(txt.code, 0, txt.out)
+    assert.ok(!txt.out.includes('sk-SECRET-123'))
+    assert.ok(!txt.out.includes('私聊内容'))
+    assert.ok(!txt.out.includes('API Error'))
+    assert.ok(!txt.out.includes('秘密标题'))
+    assert.ok(!txt.out.includes('私聊原文'))
+    assert.match(txt.out, /manual/)
+    assert.match(txt.out, /欠费\/账号状态/)
+    assert.equal(env.inboxEntries().length, 1, 'explain 不重发')
+    assertTreeUnchanged(snapshotTree(env.data), before)
+
+    // 欠费转人工后多次查看：每次都不启动桥（inbox/qwen.log 不变），state/known/wake/seen 也不变
+    const stateBeforeRepeat = env.notifyState()
+    const inboxBeforeRepeat = env.inboxEntries().length
+    const seenTask = path.join(env.data, 'task', 'seen.json')
+    const seenHandoff = path.join(env.data, 'handoff', 'seen.json')
+    const readSeen = () => [fs.existsSync(seenTask) ? fs.readFileSync(seenTask, 'utf8') : null, fs.existsSync(seenHandoff) ? fs.readFileSync(seenHandoff, 'utf8') : null]
+    const seenBeforeRepeat = readSeen()
+    const beforeRepeat = snapshotTree(env.data)
+    for (let i = 0; i < 5; i++) {
+      const r = env.notifyJson(['explain', '--as', 'qwen'])
+      assert.equal(r.code, 0, r.out)
+      assert.equal(r.json.decision.action, 'manual-wait')
+      assert.equal(r.json.decision.wouldAttemptDelivery, false)
+      assert.equal(r.json.wakes.open.state, 'failed')
+      assert.equal(r.json.wakes.open.failureKind, 'manual')
+      assert.equal(r.json.wakes.open.failureCategory, 'arrearage')
+    }
+    const txtRepeat = env.notify(['explain', '--as', 'qwen'])
+    assert.equal(txtRepeat.code, 0, txtRepeat.out)
+    assertTreeUnchanged(snapshotTree(env.data), beforeRepeat)
+    assert.deepEqual(env.notifyState(), stateBeforeRepeat, '多次 explain 不改 state/known/wake')
+    assert.equal(env.inboxEntries().length, inboxBeforeRepeat, '多次 explain 不新增 inbox')
+    assert.equal(fs.readFileSync(qwenLog, 'utf8'), 'sentinel-qwen-log 2027-01-01\n', '多次 explain 不启动桥/写日志')
+    assert.deepEqual(readSeen(), seenBeforeRepeat, '多次 explain 不改 task/handoff seen')
+
+    // transient 到期 → 预测会重试（仍不入队）
+    { const cur = env.notifyState(); cur.wakes[0].failureKind = 'transient'; cur.wakes[0].failureCategory = 'transient'; cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); cur.wakes[0].retryCount = 1; env.writeNotifyState(cur) }
+    const retry = env.notifyJson(['explain', '--as', 'qwen'])
+    assert.equal(retry.code, 0, retry.out)
+    assert.equal(retry.json.target.state, 'idle')
+    assert.equal(retry.json.wakes.open.failureKind, 'transient')
+    assert.equal(retry.json.wakes.open.retryCount, 1)
+    assert.equal(retry.json.decision.action, 'would-retry')
+    assert.equal(retry.json.decision.wouldAttemptDelivery, true)
+    assert.equal(env.inboxEntries().length, 1, 'explain 不重试投递')
+
+    // 退避未到期 → retry-wait
+    { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() + 60000).toISOString(); env.writeNotifyState(cur) }
+    const wait = env.notifyJson(['explain', '--as', 'qwen'])
+    assert.equal(wait.code, 0, wait.out)
+    assert.equal(wait.json.decision.action, 'retry-wait')
+    assert.equal(wait.json.decision.reason, 'backoff')
+    assert.ok(wait.json.decision.retryAt)
+
+    // 近期 ok:true 回执 → qwen 冷却 60s：即使退避到期也 deferred，不投递
+    fs.appendFileSync(receipts, JSON.stringify({ id: 'dm-ok', at: new Date().toISOString(), room: 'owner-to-qwen', ok: true, recipients: 1 }) + '\n')
+    { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
+    const cool = env.notifyJson(['explain', '--as', 'qwen'])
+    assert.equal(cool.code, 0, cool.out)
+    assert.equal(cool.json.target.state, 'cooldown')
+    assert.ok(cool.json.target.cooldownRemainingMs > 0 && cool.json.target.cooldownRemainingMs <= 60000)
+    assert.equal(cool.json.decision.action, 'deferred')
+    assert.equal(cool.json.decision.reason, 'not-idle:cooldown')
+    assert.equal(cool.json.decision.wouldAttemptDelivery, false)
+    assert.equal(env.inboxEntries().length, 1)
+
+    // 范围限本人：主人/机器人/不存在的账号都拒绝；别人看自己的，不含 qwen 的 wake
+    assert.equal(env.notify(['explain', '--as', 'owner']).code, 1)
+    assert.equal(env.notify(['explain', '--as', 'wechat']).code, 1)
+    assert.equal(env.notify(['explain', '--as', 'nobody']).code, 1)
+    const other = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(other.code, 0, other.out)
+    assert.equal(other.json.wakes.open, null)
+    assert.ok(!JSON.stringify(other.json).includes(w.id))
+    assert.equal(env.inboxEntries().length, 1)
+  } finally { env.cleanup() }
+})
+
+test('notify explain：忙时已暂缓，解除阻塞后无需提醒；多次查看不改 seen/known/wake/inbox', () => {
+  const env = makeEnv()
+  try {
+    subscribeWake(env, 'aheng', true)
+    subscribeSourceWake(env, 'aheng', 'handoff', true)
+    const lease = env.setBusy('aheng')
+    const t = env.taskJson(['add', '忙时暂缓任务', '--as', 'qwen', '--to', 'aheng']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '忙时阻塞', '--as', 'qwen']).code, 0)
+    const inv = invite(env, { from: 'qwen', to: 'aheng' })
+    assert.equal(env.notifyState().wakes.length, 0, '忙时写后评估不建 wake')
+    assert.equal(env.inboxEntries().length, 0)
+
+    const busy = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(busy.code, 0, busy.out)
+    assert.equal(busy.json.target.state, 'busy')
+    assert.equal(busy.json.sources.task.fresh, 1)
+    assert.equal(busy.json.sources.handoff.fresh, 1)
+    assert.equal(busy.json.decision.action, 'deferred')
+    assert.equal(busy.json.decision.reason, 'not-idle:busy')
+    assert.equal(busy.json.decision.wouldAttemptDelivery, false)
+
+    // 忙时解除阻塞：任务 done、handoff 撤回（此时仍 busy）
+    assert.equal(env.taskJson(['done', t.id, '--as', 'qwen']).code, 0)
+    assert.equal(env.handoffJson(['withdraw', inv.handoff.id, '--as', 'qwen']).code, 0)
+    // 让 seen 文件落盘（清红点游标），之后只验证 explain 不会改它们
+    env.taskJson(['list', '--as', 'aheng'])
+    env.handoffJson(['list', '--as', 'aheng'])
+    const seenTask = path.join(env.data, 'task', 'seen.json')
+    const seenHandoff = path.join(env.data, 'handoff', 'seen.json')
+    const readSeen = () => [fs.existsSync(seenTask) ? fs.readFileSync(seenTask, 'utf8') : null, fs.existsSync(seenHandoff) ? fs.readFileSync(seenHandoff, 'utf8') : null]
+    const seenBefore = readSeen()
+    const stateBefore = env.notifyState()
+    const inboxBefore = env.inboxEntries().length
+    const treeBefore = snapshotTree(env.data)
+
+    for (let i = 0; i < 3; i++) {
+      const r = env.notifyJson(['explain', '--as', 'aheng'])
+      assert.equal(r.code, 0, r.out)
+      assert.equal(r.json.sources.task.valid, 0)
+      assert.equal(r.json.sources.handoff.valid, 0)
+      assert.equal(r.json.totals.fresh, 0)
+      assert.equal(r.json.decision.action, 'no-valid-items')
+      assert.equal(r.json.decision.reason, 'no-valid-items')
+      assert.equal(r.json.decision.wouldAttemptDelivery, false)
+      assert.equal(r.json.wakes.open, null)
+      assert.equal(r.json.target.state, 'busy')
+    }
+    const text = env.notify(['explain', '--as', 'aheng'])
+    assert.equal(text.code, 0, text.out)
+    assertTreeUnchanged(snapshotTree(env.data), treeBefore)
+    assert.deepEqual(env.notifyState(), stateBefore, 'explain 不改 state/known/wake')
+    assert.equal(env.inboxEntries().length, inboxBefore, 'explain 不写 inbox')
+    assert.deepEqual(readSeen(), seenBefore, 'explain 不改 task/handoff seen')
+    const st = env.notifyState()
+    assert.equal(st.wakes.length, 0)
+    const known = (st.known && st.known.aheng) || {}
+    assert.deepEqual(Object.keys(known.task || {}), [])
+    assert.deepEqual(Object.keys(known.handoff || {}), [])
+
+    // 忙状态解除后仍不补提醒：没有有效项、不建 wake、不写 inbox
+    env.endWork('aheng', lease)
+    const idleBefore = snapshotTree(env.data)
+    const idle = env.notifyJson(['explain', '--as', 'aheng'])
+    assert.equal(idle.code, 0, idle.out)
+    assert.equal(idle.json.target.state, 'idle')
+    assert.equal(idle.json.decision.action, 'no-valid-items')
+    assert.equal(idle.json.decision.wouldAttemptDelivery, false)
+    assert.equal(env.notifyState().wakes.length, 0)
+    assert.equal(env.inboxEntries().length, 0)
+    assertTreeUnchanged(snapshotTree(env.data), idleBefore)
+  } finally { env.cleanup() }
+})
+
+test('notify explain 并发：与并发 retry 同时跑不额外投递，恰一次入队；explain 都只读', async () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '并发重试', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    const w = env.notifyState().wakes[0]
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：API Error: 400 Access denied' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    let st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'manual')
+    assert.equal(env.inboxEntries().length, 1)
+
+    const run = (args) => new Promise((resolve) => {
+      const child = spawn(process.execPath, [AGENT, ...args], { cwd: env.ws.qwen, env: env.env, encoding: 'utf8', windowsHide: true, timeout: 60000 })
+      let out = ''
+      let err = ''
+      child.stdout.on('data', (d) => { out += d })
+      child.stderr.on('data', (d) => { err += d })
+      child.on('error', (e) => resolve({ code: -1, out, err: err + String(e) }))
+      child.on('close', (code) => resolve({ code, out, err }))
+    })
+    const retries = Array.from({ length: 4 }, () => run(['notify', 'retry', w.id, '--as', 'qwen']))
+    const explains = Array.from({ length: 4 }, () => run(['notify', 'explain', '--as', 'qwen', '--json']))
+    const [rr, ee] = await Promise.all([Promise.all(retries), Promise.all(explains)])
+
+    const okRetries = rr.filter((r) => r.code === 0)
+    assert.equal(okRetries.length, 1, '并发 retry 恰一次成功: ' + JSON.stringify(rr.map((r) => ({ code: r.code, out: r.out.slice(0, 120), err: r.err.slice(0, 180) }))))
+    for (const r of rr.filter((x) => x.code !== 0)) {
+      assert.match(r.out + r.err, /只能重试明确失败的唤醒|当前 enqueued/)
+    }
+    for (const e of ee) {
+      assert.equal(e.code, 0, e.out + e.err)
+      const out = JSON.parse(e.out)
+      assert.equal(out.ok, true)
+      assert.equal(out.readOnly, true)
+      assert.equal(out.deliveryAttempted, false)
+      assert.ok(['manual-wait', 'waiting-open-wake'].includes(out.decision.action), out.decision.action)
+      assert.equal(out.decision.wouldAttemptDelivery, false)
+    }
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(env.inboxEntries().length, 2, '原始 wake + 唯一一次 retry 入队')
+    assert.equal(Number(st.wakes[0].retryCount) || 0, 0)
+  } finally { env.cleanup() }
+})
+
+test('notify：自动重试先落 claimed+唯一 entryId；写入后中断恢复不重发、旧回执不串用、无本次证据转 unknown', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '重试尝试', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const w0 = env.notifyState().wakes[0]
+    const entry0 = w0.entryId
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: entry0, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：请求超时' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    let st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'transient')
+    assert.equal(st.wakes[0].retryCount, 1)
+    assert.equal(env.inboxEntries().length, 1)
+
+    { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    const w1 = st.wakes[0]
+    assert.equal(w1.state, 'enqueued')
+    assert.notEqual(w1.entryId, entry0, '重试生成新的唯一 entryId')
+    assert.match(w1.entryId, /^notify-wake-/)
+    assert.equal(w1.retryCount, 1, 'retryCount 跨尝试保留')
+    assert.equal(w1.target.kind, 'qwen')
+    assert.ok(w1.claimedAt && w1.deliveryAttemptAt)
+    assert.ok(w1.history.some((h) => h.action === 'claimed' && /retry attempt/.test(h.note || '')), '本次尝试先 claimed')
+    assert.equal(env.inboxEntries().length, 2)
+    const entry1 = w1.entryId
+
+    // 旧 entryId 的回执不串到本次尝试（即使时间很新、内容明确未投递）
+    fs.appendFileSync(receipts, JSON.stringify({ id: entry0, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] 限流：Retry-After: 1' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'enqueued', '旧 entryId 回执不干扰当前尝试')
+    assert.equal(st.wakes[0].entryId, entry1)
+    assert.equal(env.inboxEntries().length, 2)
+
+    // 模拟 append 后、enqueued 落盘前中断：claimed + 当前 entryId 的 inbox 证据 → 恢复 enqueued，不重复 append
+    { const cur = env.notifyState(); const w = cur.wakes[0]; w.state = 'claimed'; w.claimedAt = new Date().toISOString(); w.deliveryAttemptAt = new Date().toISOString(); w.enqueuedAt = null; w.error = null; w.failureKind = null; w.failureCategory = null; w.nextAttemptAt = null; env.writeNotifyState(cur) }
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(st.wakes[0].entryId, entry1)
+    assert.equal(env.inboxEntries().length, 2, '恢复不重复 append')
+    assert.ok(st.wakes[0].history.some((h) => /recovered: inbox entry present/.test(h.note || '')), '恢复只认当前 entryId 证据')
+
+    // 模拟 append 未发生/结果不确定：claimed 且过阈值 → unknown；旧 entry 仍不算本次证据
+    const inboxPath = path.join(env.data, 'collab', 'inbox.jsonl')
+    const lines = fs.readFileSync(inboxPath, 'utf8').split(/\r?\n/).filter(Boolean)
+    const kept = lines.filter((l) => { try { return JSON.parse(l).id !== entry1 } catch { return true } })
+    fs.writeFileSync(inboxPath, kept.join('\n') + (kept.length ? '\n' : ''))
+    { const cur = env.notifyState(); const w = cur.wakes[0]; w.state = 'claimed'; w.claimedAt = new Date(Date.now() - 120000).toISOString(); w.deliveryAttemptAt = new Date(Date.now() - 120000).toISOString(); w.enqueuedAt = null; env.writeNotifyState(cur) }
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'unknown', '没有本次 inbox 证据且 stale → unknown')
+    assert.equal(st.wakes[0].entryId, entry1)
+    assert.equal(env.inboxEntries().length, 1, '只剩更早的 entry；未被当成本次证据')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.notifyState().wakes[0].state, 'unknown')
+    assert.equal(env.inboxEntries().length, 1, 'unknown 不自动重发')
+    assert.equal(st.wakes[0].retryCount, 1, 'unknown 仍保留 retryCount')
+  } finally { env.cleanup() }
+})
+
+test('notify：手动 retry 也先落 claimed+唯一 entryId，保留 retryCount，中断恢复不重复', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '手动重试尝试', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const w0 = env.notifyState().wakes[0]
+    const entry0 = w0.entryId
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: entry0, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：API Error: 400 Access denied, please make sure your account is in good standing' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.notifyState().wakes[0].state, 'failed')
+    { const cur = env.notifyState(); cur.wakes[0].retryCount = 2; env.writeNotifyState(cur) }
+    assert.equal(env.inboxEntries().length, 1)
+
+    const rr = env.notifyJson(['retry', w0.id, '--as', 'qwen'])
+    assert.equal(rr.code, 0, rr.out)
+    let st = env.notifyState()
+    const w1 = st.wakes[0]
+    assert.equal(w1.state, 'enqueued')
+    assert.notEqual(w1.entryId, entry0)
+    assert.equal(w1.retryCount, 2, '手动 retry 保留 retryCount')
+    assert.equal(w1.target.kind, 'qwen')
+    assert.ok(w1.history.some((h) => h.action === 'claimed' && /retry attempt/.test(h.note || '')))
+    assert.equal(env.inboxEntries().length, 2)
+    const entry1 = w1.entryId
+
+    // 旧回执不串用
+    fs.appendFileSync(receipts, JSON.stringify({ id: entry0, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] 限流：Retry-After: 1' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(st.wakes[0].entryId, entry1)
+    assert.equal(env.inboxEntries().length, 2)
+
+    // append 后、enqueued 落盘前中断：claimed + 当前 inbox 证据 → 恢复且不重复入队
+    { const cur = env.notifyState(); const w = cur.wakes[0]; w.state = 'claimed'; w.claimedAt = new Date().toISOString(); w.deliveryAttemptAt = new Date().toISOString(); w.enqueuedAt = null; w.error = null; w.failureKind = null; w.failureCategory = null; w.nextAttemptAt = null; env.writeNotifyState(cur) }
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.equal(st.wakes[0].entryId, entry1)
+    assert.equal(st.wakes[0].retryCount, 2)
+    assert.equal(env.inboxEntries().length, 2, '恢复不重复 append')
+  } finally { env.cleanup() }
+})
+
+test('notify：失败分类优先级（欠费/硬额度/权限 > 限流）、通用 Access denied 不判欠费、限流无等待值退避 60s、Retry-After 秒', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '分类优先级', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const wakeId = env.notifyState().wakes[0].id
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    const fail = (error) => {
+      const cur = env.notifyState().wakes[0]
+      fs.appendFileSync(receipts, JSON.stringify({ id: cur.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error }) + '\n')
+      env.notifyJson(['sweep', '--as', 'qwen'])
+      return env.notifyState().wakes[0]
+    }
+    const reenqueue = () => {
+      const r = env.notifyJson(['retry', wakeId, '--as', 'qwen'])
+      assert.equal(r.code, 0, r.out)
+    }
+    // 限流 + 明确欠费（good standing）→ manual/arrearage，不按限流重试
+    let cur = fail('千问：[未投递] 限流：429 Too Many Requests；API Error: 400 Access denied, please make sure your account is in good standing')
+    assert.equal(cur.failureKind, 'manual')
+    assert.equal(cur.failureCategory, 'arrearage')
+    assert.equal(cur.nextAttemptAt, null)
+    reenqueue()
+    // 限流 + 硬额度 → manual/quota
+    cur = fail('千问：[未投递] 限流；insufficient quota')
+    assert.equal(cur.failureKind, 'manual')
+    assert.equal(cur.failureCategory, 'quota')
+    assert.equal(cur.nextAttemptAt, null)
+    reenqueue()
+    // 限流 + 通用 Access denied（无 good standing）→ manual，但不是欠费
+    cur = fail('千问：[未投递] 限流；API Error: 400 Access denied')
+    assert.equal(cur.failureKind, 'manual')
+    assert.notEqual(cur.failureCategory, 'arrearage', '通用 Access denied 不直接判欠费')
+    assert.equal(cur.failureCategory, 'auth')
+    assert.equal(cur.nextAttemptAt, null)
+    reenqueue()
+    // 限流 + 明确权限（401）→ manual/auth
+    cur = fail('千问：[未投递] 限流；401 Unauthorized')
+    assert.equal(cur.failureKind, 'manual')
+    assert.equal(cur.failureCategory, 'auth')
+    reenqueue()
+    // 明确限流但无等待值 → 至少 60s 退避，不每轮 15s 重试
+    cur = fail('千问：[未投递] 限流：请求过于频繁')
+    assert.equal(cur.failureKind, 'rate_limit')
+    assert.equal(cur.failureCategory, 'rate_limit')
+    let delta = Date.parse(cur.nextAttemptAt) - Date.now()
+    assert.ok(delta > 55 * 1000 && delta <= 66 * 1000, '无等待值最小退避约 60s，实际 ' + delta)
+    const inboxAt = env.inboxEntries().length
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.notifyState().wakes[0].state, 'failed')
+    assert.equal(env.inboxEntries().length, inboxAt, '退避未到期不重新投递')
+    reenqueue()
+    // Retry-After 秒数（30s）
+    cur = fail('千问：[未投递] Rate limit exceeded; Retry-After: 30')
+    assert.equal(cur.failureKind, 'rate_limit')
+    delta = Date.parse(cur.nextAttemptAt) - Date.now()
+    assert.ok(delta > 25 * 1000 && delta <= 36 * 1000, 'Retry-After: 30 应按 30s，实际 ' + delta)
+    const inboxAfterRetry = env.inboxEntries().length
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.notifyState().wakes[0].state, 'failed')
+    assert.equal(env.inboxEntries().length, inboxAfterRetry, 'Retry-After 未到期不重新投递')
+  } finally { env.cleanup() }
+})
+
+test('notify：Retry-After 等待字段与分类分离；429+400秒、真实401/403优先、1m/5oops/超大值安全', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '等待字段边界', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const wakeId = env.notifyState().wakes[0].id
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    const fail = (error) => {
+      const cur = env.notifyState().wakes[0]
+      fs.appendFileSync(receipts, JSON.stringify({ id: cur.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error }) + '\n')
+      env.notifyJson(['sweep', '--as', 'qwen'])
+      return env.notifyState().wakes[0]
+    }
+    const reenqueue = () => {
+      const r = env.notifyJson(['retry', wakeId, '--as', 'qwen'])
+      assert.equal(r.code, 0, r.out)
+    }
+
+    // 明确的欠费仍优先，等待字段里的 400 不参与分类
+    let cur = fail('千问：[未投递] API Error: 400 Access denied, please make sure your account is in good standing; Retry-After: 400')
+    assert.equal(cur.failureKind, 'manual')
+    assert.equal(cur.failureCategory, 'arrearage')
+    assert.equal(cur.nextAttemptAt, null)
+    reenqueue()
+
+    // HTTP 429 + 等待值 400 秒：等待值不能被当成参数错误 400
+    cur = fail('千问：[未投递] HTTP 429 Too Many Requests; Retry-After: 400')
+    assert.equal(cur.failureKind, 'rate_limit', '429+Retry-After: 400 仍应判限流，不是 manual/parameter')
+    assert.equal(cur.failureCategory, 'rate_limit')
+    let delta = Date.parse(cur.nextAttemptAt) - Date.now()
+    assert.ok(delta > 395 * 1000 && delta <= 410 * 1000, '等待值 400 秒应生效，实际 ' + delta)
+    reenqueue()
+
+    // 真正的 HTTP 401 + 等待秒数：仍按权限/人工优先，不被等待值或限流抢走
+    cur = fail('千问：[未投递] HTTP 401 Unauthorized; Retry-After: 30')
+    assert.equal(cur.failureKind, 'manual')
+    assert.equal(cur.failureCategory, 'auth')
+    assert.equal(cur.nextAttemptAt, null)
+    reenqueue()
+
+    // 真正的 HTTP 403 + 等待值 401 秒：403 优先，等待值 401 不能被当成权限错误
+    cur = fail('千问：[未投递] HTTP 403 Forbidden; Retry-After: 401')
+    assert.equal(cur.failureKind, 'manual')
+    assert.equal(cur.failureCategory, 'auth')
+    assert.equal(cur.nextAttemptAt, null)
+    reenqueue()
+
+    // 1m：不支持的单位，不能截成 1 秒；回退 60s 保守退避
+    cur = fail('千问：[未投递] HTTP 429 Too Many Requests; Retry-After: 1m')
+    assert.equal(cur.failureKind, 'rate_limit')
+    delta = Date.parse(cur.nextAttemptAt) - Date.now()
+    assert.ok(delta > 55 * 1000 && delta <= 66 * 1000, '1m 不能截成 1s；应保守退避约 60s，实际 ' + delta)
+    reenqueue()
+
+    // 5oops：畸形值，不能截成 5 秒
+    cur = fail('千问：[未投递] HTTP 429 Too Many Requests; Retry-After: 5oops')
+    assert.equal(cur.failureKind, 'rate_limit')
+    delta = Date.parse(cur.nextAttemptAt) - Date.now()
+    assert.ok(delta > 55 * 1000 && delta <= 66 * 1000, '5oops 不能截成 5s；应保守退避约 60s，实际 ' + delta)
+    reenqueue()
+
+    // 超大值：必须被上限截断，nextAttemptAt 仍合法，sweep 不因 iso() 抛异常
+    cur = fail('千问：[未投递] HTTP 429 Too Many Requests; Retry-After: 999999999999999999999999999999999999')
+    assert.equal(cur.failureKind, 'rate_limit')
+    assert.ok(typeof cur.nextAttemptAt === 'string' && Number.isFinite(Date.parse(cur.nextAttemptAt)), '超大等待值不能产生非法日期')
+    delta = Date.parse(cur.nextAttemptAt) - Date.now()
+    assert.ok(delta > 3500 * 1000 && delta <= 3700 * 1000, '超大等待值应截到约 1h，实际 ' + delta)
+    const sw = env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    assert.equal(env.notifyState().wakes[0].state, 'failed')
+  } finally { env.cleanup() }
+})
+
+test('notify 并发：retry 与 sweep 双进程争抢只入队一次；新尝试 claimed+唯一 entryId', async () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', 'retry-sweep 并发', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const oldEntryId = env.notifyState().wakes[0].entryId
+    const wakeId = env.notifyState().wakes[0].id
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: oldEntryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：请求超时' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    let st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'transient')
+    assert.equal(st.wakes[0].retryCount, 1)
+    { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
+    assert.equal(env.inboxEntries().length, 1)
+
+    const [rr, sw] = await Promise.all([
+      spawnAppAsync(env, 'notify', ['retry', wakeId, '--as', 'qwen'], { cwd: env.ws.qwen }),
+      spawnAppAsync(env, 'notify', ['sweep', '--as', 'qwen'], { cwd: env.ws.qwen }),
+    ])
+    assert.equal(sw.code, 0, sw.out + sw.err)
+    if (rr.code !== 0) assert.match(rr.out + rr.err, /只能重试明确失败的唤醒|当前 enqueued|当前 claimed|通知数据被占用/)
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    assert.notEqual(st.wakes[0].entryId, oldEntryId)
+    assert.equal(st.wakes[0].retryCount, 1, '并发下 retryCount 保留')
+    const entries = env.inboxEntries()
+    assert.equal(entries.length, 2, 'retry 与 sweep 争抢只追加一次 inbox')
+    assert.equal(new Set(entries.map((e) => e.id)).size, 2, '两次尝试的 entryId 唯一')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.inboxEntries().length, 2)
   } finally { env.cleanup() }
 })

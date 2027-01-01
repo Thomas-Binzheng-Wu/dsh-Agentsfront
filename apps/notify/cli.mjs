@@ -13,6 +13,25 @@ function localTime(iso) {
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
 }
 const STATE_ZH = { claimed: '已领取待投递', enqueued: '已入队', failed: '投递失败', unknown: '结果未知（不自动重发）', read: '已读', closed: '已关闭' }
+const FAILURE_KIND_ZH = { rate_limit: '限流重试', transient: '临时故障退避', manual: '人工处理（不自动重试）' }
+const FAILURE_CAT_ZH = { arrearage: '欠费/账号状态', auth: '鉴权/权限', parameter: '参数', quota: '硬额度', unknown: '未知原因', rate_limit: '限流', transient: '临时故障', 'unknown-delivery': '结果未知' }
+const TARGET_STATE_ZH = { idle: '空闲', busy: '忙', unknown: '未知（不投递）', cooldown: '冷却中', unsupported: '不支持投递目标' }
+const DECISION_ZH = {
+  'would-enqueue': '若此刻 sweep，会尝试新建并投递一次唤醒（只是预测，未执行）',
+  'would-retry': '若此刻 sweep，会尝试重试投递失败唤醒（只是预测，未执行）',
+  deferred: '不投递：目标忙/未知/冷却，等补查',
+  'retry-wait': '不投递：退避未到期',
+  'retry-blocked': '不投递：重试前复核未通过',
+  'manual-wait': '不自动投递：失败已转人工',
+  'aborted-recheck': '不投递：入队前复核未通过',
+  'would-close': '若此刻 sweep，会关闭打开唤醒（无有效项），不投递',
+  'not-waking': '不投递：订阅未开启唤醒或已暂停',
+  'no-subscriptions': '不投递：没有订阅',
+  'no-valid-items': '不投递：当前没有有效待办',
+  'no-fresh-items': '不投递：没有新的待提醒事项',
+  'waiting-open-wake': '不投递：已有打开唤醒（不重复叫醒）',
+  none: '不投递',
+}
 const HELP = [
   '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请；目标：DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）',
   '',
@@ -23,13 +42,18 @@ const HELP = [
   '  show <wakeId> [--json]    看一次唤醒的详情（接收账号本人或主人；只读）',
   '  sweep [--json]            手动补查一次（clock 每 15 秒也会跑）：清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒',
   '  retry <wakeId> [--json]   手动重试一个明确失败的唤醒（仅接收账号本人或主人；锁内重查订阅/有效项/忙闲/冷却；不恢复暂停订阅）',
+  '  explain [--json]          只读诊断（仅本人）：task/handoff 各自订阅与有效/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却、',
+  '                             以及「若此刻 sweep 会不会尝试投递」的预测；不 sweep、不改 known/seen/wake、不入队、不调 CLI、不露原始报错',
   '',
   '规则：默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff）；原应用（任务板/交接单）管红点，notify 不新增未读；',
   '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；',
   '自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；',
-  '失败分类：欠费/鉴权/参数/硬额度/未知错误 → failed(manual)，等 notify retry；仅可恢复的速率限制按剩余冷却/Retry-After；',
+  '失败分类：明确欠费/硬额度/权限/参数/未知错误 → failed(manual)（优先于限流；通用 Access denied 不判欠费），等 notify retry；',
+  '仅可恢复的速率限制按 Retry-After/剩余冷却（等待字段先与 400/401/403 分类分离；仅完整数值+秒/ms 单位，非法/不支持回退 60s，超大值上限 1h），缺有效等待值至少退避 60s；',
+  '重试先锁内落盘 claimed+本次唯一 entryId/尝试时间/目标再入队（wakeId 稳定、retryCount 保留）；中断后只认本次 inbox 精确证据，无法确认→unknown 不重发；旧回执不串用；',
   '明确未投递的临时故障退避 60s/5m/15m/30m + 抖动，四次后转 manual；held/结果未知/回复送达失败不算未投递；',
   'notify list 不改 handoff 未读游标、不接手；已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读；微信机器人不用。',
+  'explain 是只读快照：不含尚未应用的桥回执及 claimed 恢复；--as 是现有本地账号选择（非身份鉴权）；不发消息、不写任何文件；预测只表示「按当前快照若 sweep 会尝试投递」，不等于实际已投递。',
   '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话、Codex 线程或 Qwen/Antigravity 桥（不写私聊记录）。',
 ].join('\n')
 
@@ -65,7 +89,7 @@ function resolveCaller(accounts, opts, { allowOwner = false } = {}) {
     if (!a) fail('认不出你是谁：当前目录 ' + process.cwd() + ' 不在任何账号的工作区里。用 --as <账号> 指定。')
   }
   if (a.kind === 'bridge') fail('微信机器人不用 notify。')
-  if (!allowOwner && a.kind) fail('notify list 只给成员 Agent 账号用。')
+  if (!allowOwner && a.kind) fail('notify 只给成员 Agent 账号用（explain/list 范围限本人；owner/bridge 不用）。')
   return a
 }
 function itemLine(it) {
@@ -140,6 +164,94 @@ function cmdRetry(accounts, argv) {
   console.log('✔ 已手动重试唤醒 ' + w.id + '：已入队 ' + (w.entryId || '') + '（状态 ' + w.state + '）')
 }
 
+function explainItemLabel(it) {
+  if (!it) return '?'
+  return it.source === 'handoff' ? 'handoff:' + it.handoffId + '@' + it.seq : 'task:' + it.taskId + '#' + it.episode
+}
+
+function explainWakeLine(w, { open = false } = {}) {
+  if (!w) return ''
+  let line = '  ' + (open ? '打开 ' : '') + w.id + ' [' + (STATE_ZH[w.state] || w.state) + '/' + w.state + '] · 来源 ' + (w.source || '—') + ' · ' + (w.items || []).length + ' 项'
+  if (w.failureKind) {
+    line += ' · 失败分类 ' + w.failureKind + (w.failureCategory ? '/' + w.failureCategory : '') +
+      '（' + (FAILURE_KIND_ZH[w.failureKind] || w.failureKind) +
+      (w.failureCategory ? '；' + (FAILURE_CAT_ZH[w.failureCategory] || w.failureCategory) : '') + '）'
+  }
+  if (w.retryCount) line += ' · retryCount=' + w.retryCount
+  if (w.nextAttemptAt) line += ' · nextAttemptAt=' + localTime(w.nextAttemptAt)
+  if (w.readAt) line += ' · 已读 ' + localTime(w.readAt)
+  if (w.closedAt) line += ' · 关闭 ' + localTime(w.closedAt) + (w.closeReason ? '（' + w.closeReason + '）' : '')
+  if (w.items && w.items.length) line += ' · ' + w.items.map(explainItemLabel).join(' ')
+  return line
+}
+
+function explainReasonText(r) {
+  const s = String(r || '')
+  if (!s) return '—'
+  const map = {
+    'no-subscriptions': '没有订阅',
+    'subscription-not-waking': '订阅未开唤醒或已暂停',
+    'no-valid-items': '没有有效待办',
+    'already-known': '有效项都已确认过',
+    manual: '明确失败按 manual 停住（不自动重试）',
+    backoff: '退避未到期',
+    idle: '目标空闲',
+    'read-watch': '读不了订阅数据',
+    'read-board': '读不了任务板',
+  }
+  if (map[s]) return map[s] + '（' + s + '）'
+  if (s.startsWith('not-idle:')) {
+    const st = s.slice('not-idle:'.length)
+    return '目标当前不空闲/冷却（' + (TARGET_STATE_ZH[st] || st) + '；' + s + '）'
+  }
+  if (s.startsWith('open-wake-')) return '已有打开唤醒（' + s.slice('open-wake-'.length) + '）'
+  return s
+}
+
+function cmdExplain(accounts, argv) {
+  const opts = parseOpts(argv)
+  if (opts.help) { console.log(HELP); return }
+  if (opts.pos.length) fail('用法：' + cli('notify explain [--json]'))
+  const caller = resolveCaller(accounts, opts) // 仅成员账号本人；不给主人/机器人看别人
+  const out = L.notifyExplain({ actor: caller })
+  if (opts.json) {
+    console.log(JSON.stringify(out, null, 2))
+    if (!out.ok) process.exitCode = 1
+    return
+  }
+  console.log('通知只读诊断 · ' + (caller.nickname || caller.id) + '（' + caller.id + '） · ' + localTime(out.at))
+  console.log('  （当前快照预测：不 sweep、不改 known/seen/wake、不入队、不投递；与真实投递不同）')
+  console.log('  （不含尚未应用的桥回执及 claimed 恢复；--as 是现有本地账号选择，不是身份鉴权）')
+  if (!out.ok) {
+    console.log('  ✖ ' + ((out.error && out.error.message) || '读不了数据'))
+    process.exitCode = 1
+    return
+  }
+  for (const source of ['task', 'handoff']) {
+    const s = out.sources[source]
+    console.log('  ' + source.padEnd(7) + ' ' + (s.subscribed ? '已订阅' : '未订阅') +
+      ' · wake=' + (s.wake ? 'true' : 'false') + (s.subscribed ? ' · ' + (s.paused ? '已暂停' : '未暂停') : '') +
+      ' · 有效 ' + s.valid + ' / 可见 ' + s.visible + ' / 可唤醒 ' + s.remindable + ' / 待提醒 ' + s.fresh + '（已确认 ' + s.known + '）')
+  }
+  console.log('  总计：有效 ' + out.totals.valid + ' / 可见 ' + out.totals.visible + ' / 可唤醒 ' + out.totals.remindable + ' / 待提醒 ' + out.totals.fresh + '（已确认 ' + out.totals.known + '）')
+  if (out.wakes.open) console.log(explainWakeLine(out.wakes.open, { open: true }))
+  else console.log('  打开唤醒：无')
+  if (out.wakes.recent.length) for (const w of out.wakes.recent) console.log(explainWakeLine(w))
+  else console.log('  最近已结束唤醒：无')
+  const tg = out.target
+  let tline = '  目标：' + (tg.kind || '—') + ' · ' + (TARGET_STATE_ZH[tg.state] || tg.state) + ' [' + tg.state + ']'
+  if (tg.cooldownRemainingMs !== null && tg.cooldownRemainingMs !== undefined) {
+    tline += ' · 冷却剩余 ' + Math.ceil(tg.cooldownRemainingMs / 1000) + ' 秒'
+  }
+  console.log(tline)
+  const d = out.decision
+  console.log('  判断：' + (DECISION_ZH[d.action] || d.action) + '（' + d.action + '） · wouldAttemptDelivery=' + d.wouldAttemptDelivery)
+  console.log('  原因：' + explainReasonText(d.reason))
+  if (d.reasons && d.reasons.length) console.log('  依据：' + d.reasons.join(' / '))
+  if (d.retryAt) console.log('  下次自动重试：' + localTime(d.retryAt))
+  if (d.wouldUpdateItems) console.log('  注意：打开唤醒的事项列表与当前快照不同；若 sweep 会先更新 items（不会因此重复投递）')
+}
+
 const argv = process.argv.slice(2)
 const sub = argv[0]
 if (!sub || sub === 'help' || sub === '--help' || sub === '-h') { console.log(HELP); process.exit(0) }
@@ -150,5 +262,6 @@ try {
   else if (sub === 'show') cmdShow(accounts, rest)
   else if (sub === 'sweep' || sub === 'tick') cmdSweep(accounts, rest)
   else if (sub === 'retry') cmdRetry(accounts, rest)
+  else if (sub === 'explain') cmdExplain(accounts, rest)
   else fail('不认识的 notify 子命令：' + sub + '\n用 ' + cli('notify help') + ' 看用法。')
 } catch (e) { fail(e && e.message ? e.message : String(e)) }
