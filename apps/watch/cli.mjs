@@ -14,7 +14,7 @@ function localTime(iso) {
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
 }
 const HELP = [
-  '事件订阅 watch —— 按来源订阅事件（task=任务受阻、handoff=交接邀请）',
+  '事件订阅 watch —— 按来源订阅事件（task=任务受阻、handoff=交接邀请、review=待复核）',
   '',
   '用法：' + cli('watch <命令> [参数]'),
   '',
@@ -24,9 +24,9 @@ const HELP = [
   '  pause <来源> / resume <来源>    暂停 / 恢复该来源的通知（暂停期间不新建唤醒）',
   '  rm <来源>                       退订',
   '',
-  '来源：' + L.SOURCES.join(' / ') + '（task = 任务板 task blocked；handoff = 发给我、仍可接手的交接邀请）',
+  '来源：' + L.SOURCES.join(' / ') + '（task = 任务板 task blocked；handoff = 发给我、仍可接手的交接邀请；review = 我作为审查人、仍待复核且可见的问题）',
   '选项：--as <账号> 指定调用者（默认按当前目录认人）；--json 机器可读输出。',
-  '默认 wake=false；两个来源各自订阅/开关/暂停（task --wake 不继承到 handoff）；只有订阅 wake=true、未暂停、且你的目标（DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）空闲，notify 才会投递唤醒。',
+  '默认 wake=false；各来源各自订阅/开关/暂停（--wake 不互相继承）；只有订阅 wake=true、未暂停、且你的目标（DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）空闲，notify 才会投递唤醒。',
   '订阅本身不产生未读红点（红点仍由原应用管）；微信机器人/主人不用。',
 ].join('\n')
 
@@ -66,7 +66,7 @@ function resolveMember(accounts, opts) {
 }
 function parseSource(raw) {
   const s = String(raw ?? '').trim().toLowerCase()
-  if (!L.SOURCES.includes(s)) fail('不支持的订阅来源：' + raw + '（目前只支持 ' + L.SOURCES.join(' / ') + '：task=任务受阻、handoff=交接邀请）')
+  if (!L.SOURCES.includes(s)) fail('不支持的订阅来源：' + raw + '（目前只支持 ' + L.SOURCES.join(' / ') + '：task=任务受阻、handoff=交接邀请、review=待复核）')
   return s
 }
 function subLine(s) {

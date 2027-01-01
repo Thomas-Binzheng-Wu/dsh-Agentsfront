@@ -223,7 +223,6 @@ export function newDispatchFailures(since) {
     return out;
   } catch { return []; }
 }
-// 收件箱被取走 → 稍等 dispatch 落地，把 dsh-collab 的「没送到」也报出来（如 Codex 桥限流）
 function lastReceiptFor(entryId) {
   if (!entryId) return null;
   try {
@@ -235,18 +234,58 @@ function lastReceiptFor(entryId) {
     return last;
   } catch { return null; }
 }
-export async function finishDelivery(entryId, before, okLine) {
+// 回执只属于当前 entryId：不引用 messages.jsonl 里的全局「没送到」。
+// 明确失败只认 dispatch-failed；held / unknown / 其他未知失败分开，避免把并发条目的失败算到本条。
+export function classifyReceipt(receipt) {
+  if (!receipt) return 'none';
+  if (receipt.ok === true) return 'success';
+  if (receipt.held === true || receipt.reason === 'held') return 'held';
+  if (receipt.unknown === true || receipt.reason === 'unknown'
+    || receipt.status === '状态未知' || String(receipt.error || '').includes('状态未知')) return 'unknown';
+  if (receipt.reason === 'dispatch-failed') return 'failed';
+  return 'unknown';
+}
+function oneLine(s) {
+  return String(s == null ? '' : s).replace(/\s*[\r\n]+\s*/g, ' ').trim();
+}
+async function waitForReceipt(entryId, timeoutMs, pollMs) {
+  const t0 = Date.now();
+  for (;;) {
+    const receipt = lastReceiptFor(entryId);
+    if (receipt) return receipt;
+    const left = timeoutMs - (Date.now() - t0);
+    if (left <= 0) return null;
+    await new Promise((r) => setTimeout(r, Math.min(pollMs, left)));
+  }
+}
+export async function finishDelivery(entryId, takenLine, { waitMs = 1200, pollMs = 50 } = {}) {
   const drained = await waitDrained(entryId, 4500);
   if (!drained) {
     console.log('  ⚠ 4.5 秒内没被取走：dsh-collab 插件可能没在跑，或没装。消息还在 inbox.jsonl 里，插件起来后 10 分钟内会补投。');
-    return { drained: false, failures: [] };
+    return { drained: false, status: 'not-taken', receipt: null, held: false };
   }
-  console.log(okLine);
-  await new Promise((r) => setTimeout(r, 1200));
-  const failures = newDispatchFailures(before);
-  for (const t of failures) console.log('  ⚠ ' + t);
-  const last = lastReceiptFor(entryId);
-  const held = !!(last && last.reason === 'held');
-  if (held) console.log('  ⏸ 收件人处于工作中：这条消息已暂存（不叫醒），回到空闲后只把最早 1 条送进对话。');
-  return { drained: true, failures, held };
+  console.log(takenLine || '  ✔ 已从收件箱取走（dsh-collab 在跑）；等待本条目回执…');
+  const receipt = await waitForReceipt(entryId, waitMs, pollMs);
+  const status = classifyReceipt(receipt);
+  if (status === 'success') {
+    const count = Number.isFinite(Number(receipt.recipients)) ? Number(receipt.recipients) : null;
+    const detail = Array.isArray(receipt.detail) ? receipt.detail.map(oneLine).filter(Boolean) : [];
+    let extra = '';
+    if (count !== null || detail.length) {
+      extra = '（' + [
+        count !== null ? '收件目标 ' + count + ' 个' : '',
+        detail.length ? detail.join('、') : '',
+      ].filter(Boolean).join('：') + '）';
+    }
+    console.log('  ✔ 已送达投递端：本条目回执成功' + extra + '。');
+  } else if (status === 'held') {
+    console.log('  ⏸ 已暂存：收件人处于工作中，本条目已暂存（不叫醒），回到空闲后只把最早 1 条送进对话。');
+  } else if (status === 'failed') {
+    console.log('  ⚠ 本条目明确未投递：' + (oneLine(receipt.error) || '投递端返回 dispatch-failed（没有错误详情）'));
+  } else if (status === 'unknown') {
+    console.log('  … 本条目暂无结果：投递端回执状态未知。');
+  } else {
+    console.log('  … 本条目暂无结果：等待 ' + (Number(waitMs) / 1000).toFixed(1) + ' 秒仍未收到本条目的回执；已从收件箱取走不等于已送达。');
+  }
+  return { drained: true, status, receipt, held: status === 'held' };
 }

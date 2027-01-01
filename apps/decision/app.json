@@ -1,0 +1,20 @@
+{
+  "id": "decision",
+  "title": "决策记录",
+  "summary": "跨会话可追溯的决策记录：标题/背景/采用理由/确认人/替代旧决定；add/list/show/search；不叫醒，只挂未读",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "decisions",
+    "adr",
+    "决策",
+    "决策记录"
+  ],
+  "help": [
+    "add \"<决定标题>\" --reason \"采用理由\" [--context \"背景\"] [--confirmed-by a,b] [--supersedes d-…] [--tags a,b]   记一条（默认确认人=记录人；旧决定保留并标记被替代）",
+    "list [--status active|superseded|all] [--tag 标签] [--author 账号] [--confirmed-by 账号] [--mine] [--limit N]   看（最新在前；任何 list 即使筛选/截断或 0 条也清自己的全部决策未读；show/search 不清；自己 add 不推进已读游标）",
+    "show <id> · search \"<词>\" [--status …] [--tag 标签] [--limit N]   看详情/搜索（只读，不清未读）",
+    "记录写入后不可改删：要改就用新决定 --supersedes 旧决定；确认人和替代关系跨会话保留；微信机器人不用；数据 data/decision/"
+  ]
+}

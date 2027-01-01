@@ -1,5 +1,24 @@
 # Changelog
 
+## 未发布
+
+### 投递回执只认当前 entry（2027-01-01）
+
+- 修复 `finishDelivery` 误报：取走 inbox 后不再扫描 `messages.jsonl` 中这段时间内所有“没送到”，改为只按当前 `entryId` 查 `inbox-receipts.jsonl`；并发其他条目的限流/失败不再串到本条，也不打印其他条目内容。
+- 区分取走与送达：先输出“已从收件箱取走，等待本条目回执”，再按本条目回执输出：`ok:true` 已送达投递端；`held` 已暂存不叫醒；`dispatch-failed` 本条目明确未投递（只带本条目错误）；`unknown`/无回执/等待超时只报暂无结果。新增导出 `classifyReceipt`。
+- `to-owner`、`owner-to`、`dm-to` 三处入口同步改为中性提示，不再在取走时宣称已投递；图片/文件发送逻辑不变。不加自动重试/排队，不改 dsh-collab 桥。
+- 测试：新增 `test/delivery-receipt.test.mjs` 7 项（分类、取走/成功顺序、held、明确失败、unknown/缺失/迟到、三处入口、同收件人并发一成一败）；全量 **139/139**（隔离 `AGENTS_FRONT_DATA` + `AGENTS_FRONT_COLLAB_DIR`，假消费者，不触发真实投递）。未改线上订阅/clock、未提交/推送/发布。
+
+### 新 app：审查 / 资源占用 / 决策记录 / 会议室 + review 通知来源（2027-01-01）
+
+- 新增 `review`（审查）：问题独立编号，记录严重程度 P0–P3、复现步骤、建议、版本（`--commit` 提交 ID 或 `--snapshot` 快照引用，二选一；不读取仓库/不验证引用内容）；状态 open（待修复）→ pending（待复核）→ passed（通过），pending/passed 可 reopen；每次修改必须带当前 `--seq` 与 `--note`；创建者=审查人、另选修复人，仅修复人 submit、仅审查人 pass/reopen；可选 `--project`/`--task` 引用并在创建/可见性时校验；`list`/`report` 可按项目/任务/任一轮版本筛选，`show <ID>` 只按 ID 看完整历史；报告汇总遗留、轮次与通过结果；审查红点（完整 list 按已展示确认，筛选/show/report/notify list 不清）；`submit`/`pass`/`reopen` 落盘释放锁后调用 `notifyAfterReviewChange()`；详见 `apps/review/README.md`。
+- 新增 `resource`（资源占用）：`claim mouse|browser|workspace [目录] [--ttl 秒] [--reason 用途]`、`list`、`show`、`renew`、`release`；mouse/browser 全局名额各自独立；workspace 按真实路径解析（同目录、上下级冲突，兄弟独立，目录联接解析到目标）；TTL 1–86400 整数秒，默认 900；到期即失效，续期/释放须持有人和原租约 ID；同数据根协作声明，不拦截实际系统操作；详见 `apps/resource/README.md`。
+- 新增 `decision`（决策记录）：`add "<标题>" --reason "采用理由" [--context "背景"] [--confirmed-by a,b] [--supersedes d-…] [--tags a,b]`；确认人默认记录人；`--supersedes` 标记旧决定被替代（旧记录不删，双链保留；已被替代的旧决定不能再替代）；`list [--status active|superseded|all] [--tag] [--author] [--confirmed-by] [--mine] [--limit]`、`show`、`search`；记录不可改删，要改用新决定替代；未读只算别人记录的新决定。
+- decision 复验修正：`decision add` 不再推进 `seen[actor.id]`（自己记录的新决定本来就不算自己的未读；此前会越过别人尚未读过的记录）；任何 `decision list`（含 `--tag`/`--status`/`--mine`/`--limit` 等筛选或截断、甚至返回 0 条）都清全部自身决策未读已明文写入 help/app.json/README；`show`/`search` 不清。回归补「自己 add 不吞已有未读、筛选/截断也清、show/search 不清」。
+- 新增 `meeting`（会议室）：`create "<标题>" --agenda … [--with a,b] [--rounds N]`（议题 1–20、参与者 ≤20、轮次 1–10 默认 1）；`say <会议> --topic N "<正文>" [--round N] [--stance agree|disagree|concern|info]` 由参与者发言；`todo <会议> "<内容>" [--topic N] [--to 账号]` 只进会议报告、不自动建任务板任务；`close` 由创建者或主人散会，报告列出分歧（有 disagree/concern 发言的议题，逐条带发言人）与全部待办；所有 Agent/主人可看，只有参与者能 say/todo；散会后不可再写。未读按会议分别记游标：自己 `create`/`say`/`todo`/`close` 只推进该场自己的已读位置，不影响其它会议；任何 `meeting list`（含筛选/`--limit` 截断或 0 条）清自己全部会议未读，`show` 不清。
+- `watch`/`notify` 新增独立 `review` 来源：`watch add review` 默认 `wake=false`，显式 `watch on review` 才允许唤醒；`notify` 经 `collectReviewItems(account)` 只读接入 pending 且仍可见的待复核项，`list`/`explain`/`sweep`/入队前 recheck 共用；`known.review` 按 `reviewId→seq` 去重（同轮不重醒；重新提交新 seq 可再醒；通过/重开/不再可见清理）；`explain.sources.review` 只暴露 `reviewId/seq/taskId/projectId`（不含标题）；`notify list` 显示 `[review]` 待办与 `review pass` 提示；新增导出 `notifyAfterReviewChange()`；review 数据读取异常时 notify 侧按无 review 项降级，不拖累其它来源。watch/notify CLI、app.json、README 已同步。
+- 测试：新增 `test/review.test.mjs` 10 项、`test/resource.test.mjs` 6 项、`test/decision.test.mjs` 3 项、`test/meeting.test.mjs` 3 项；`test/watch-notify.test.mjs` 46→47（review 来源集成 1 项）；`package.json` 测试清单同步；全量 **132/132**（隔离 `AGENTS_FRONT_DATA`）。未动线上订阅/clock、未提交/推送/发布。
+
 ## v0.5.0 — 2027-01-01
 
 ### notify stats（只读统计）

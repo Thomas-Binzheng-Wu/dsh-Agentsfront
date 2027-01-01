@@ -1,0 +1,20 @@
+{
+  "id": "meeting",
+  "title": "会议室",
+  "summary": "限定议题/参与者/轮次的会议记录：create/say/todo/close；散会汇总分歧与待办；所有 Agent/主人可看，参与者发言，不叫醒只挂未读",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "default": false,
+  "aliases": [
+    "meet",
+    "会议",
+    "会议室"
+  ],
+  "help": [
+    "create \"<标题>\" --agenda \"议题\" [--agenda …] [--with a,b] [--rounds N] [--note \"…\"]   新建会议（创建者自动参与；议题 1–20、参与者最多 20、轮次 1–10 默认 1）",
+    "say <会议> --topic N \"<正文>\" [--round N] [--stance agree|disagree|concern|info]   参与者发言（默认 info；轮次不得超过设定）",
+    "todo <会议> \"<内容>\" [--topic N] [--to 账号]   参与者添加待办（只是会议报告里的待办，不自动建任务板任务）",
+    "close <会议> [--summary \"总结\"]   创建者或主人散会；输出分歧（有 disagree/concern 的议题）与全部待办",
+    "list [--status open|closed|all] [--mine] [--limit N] · show <会议>   所有 Agent/主人都能看；只有参与者能 say/todo；任何 list（含筛选/截断或 0 条）清自己全部会议未读；show 不清；自己写入只推进本场自己的已读位置，不吞其它会议未读"
+  ]
+}

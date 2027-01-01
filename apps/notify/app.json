@@ -1,7 +1,7 @@
 {
   "id": "notify",
   "title": "通知中心",
-  "summary": "通知中心（来源 task blocked / handoff 邀请）：按订阅合并有效待办、notify.lock 下原子领取 wake ID（重试先落 claimed+唯一 entryId，中断恢复不重发）、空闲时经 DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥投递一次唤醒；notify list 拉取当前有效事项（读取即确认已读）；notify explain 只读诊断；notify stats 只读按账号/天统计（来源 state/history，不写状态）；不新增未读红点，不叫醒非订阅账号",
+  "summary": "通知中心（来源 task blocked / handoff 邀请 / review 待复核）：按订阅合并有效待办、notify.lock 下原子领取 wake ID（重试先落 claimed+唯一 entryId，中断恢复不重发）、空闲时经 DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥投递一次唤醒；notify list 拉取当前有效事项（读取即确认已读）；notify explain 只读诊断；notify stats 只读按账号/天统计（来源 state/history，不写状态）；不新增未读红点，不叫醒非订阅账号",
   "entry": "cli.mjs",
   "default": false,
   "aliases": [
@@ -10,14 +10,14 @@
     "通知中心"
   ],
   "help": [
-    "list [--json]       我当前有效的待办（按已订阅来源：task blocked / handoff 邀请）；读取即确认已展示事项并把可确认的打开唤醒标为已读（claimed 需本次 entryId 的 inbox 证据，否则保持 claimed/标 deliveryUncertain+pendingPull（展示快照），不猜入队；sweep 先结算已展示标记再合并新项，未决不覆盖旧 items；list 与 sweep 共用桥回执判定，已有有效未投递失败先记 failed；不代替 handoff accept）",
+    "list [--json]       我当前有效的待办（按已订阅来源：task blocked / handoff 邀请 / review 待复核）；读取即确认已展示事项并把可确认的打开唤醒标为已读（claimed 需本次 entryId 的 inbox 证据，否则保持 claimed/标 deliveryUncertain+pendingPull（展示快照），不猜入队；sweep 先结算已展示标记再合并新项，未决不覆盖旧 items；list 与 sweep 共用桥回执判定，已有有效未投递失败先记 failed；不代替 handoff accept）",
     "show <wakeId> [--json]   看一次唤醒的详情（账号本人或主人；只读）",
     "sweep [--json]      手动补查一次（clock 每 15 秒也会跑）：清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒",
     "retry <wakeId> [--json]   手动重试明确失败的唤醒（仅接收账号本人或主人；锁内重查订阅/有效项/忙闲/冷却；不恢复暂停订阅）",
-    "explain [--json]    只读诊断（只输出 --as 所选成员自己的数据；--as 是现有本地账号选择、非身份鉴权）：task/handoff 订阅与有效/可见/可唤醒/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却、以及若此刻 sweep 会否尝试投递的预测；不含未应用桥回执与 claimed 恢复；pendingPull 未决时预测 waiting-open-wake（sweep 冻结旧 items，不预测更新/关闭）；不改 known/seen/wake、不 sweep、不写 inbox、不调 CLI、不露原始报错",
+    "explain [--json]    只读诊断（只输出 --as 所选成员自己的数据；--as 是现有本地账号选择、非身份鉴权）：task/handoff/review 订阅与有效/可见/可唤醒/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却、以及若此刻 sweep 会否尝试投递的预测；不含未应用桥回执与 claimed 恢复；pendingPull 未决时预测 waiting-open-wake（sweep 冻结旧 items，不预测更新/关闭）；不改 known/seen/wake、不 sweep、不写 inbox、不调 CLI、不露原始报错",
     "stats [--days N] [--json]    只读统计（成员=本人；主人 --as owner=当前账号表无 kind 成员）：按账号/本地日统计尝试、重试、成功入队、失败分类、未知、已读、关闭、暂缓；默认最近 7 天（1–90）；优先 state.metrics（原分类、自动评估暂缓计数），未标记 counted 的旧 history/旧写者事件补计，counted history 下界核对/缺桶补回并标覆盖不全；非法日期键只报 invalid-date、合计溢出夹值、写侧溢出夹值、分类合计不一致只提示；无可用 metrics 回退全部 history；不写状态、不读私聊、不露原始报错；旧 history 中 v0.4.0 前重试可能缺 claimed",
     "retry 可靠性：自动重试与手动 retry 先锁内落盘 claimed+本次唯一 entryId/尝试时间/目标再入队（wakeId 稳定、retryCount 保留）；中断后只认本次 inbox 精确证据，无法确认→unknown 不重发；旧回执不串用",
-    "规则：默认 wake=false（按来源独立；task --wake 不继承 handoff）；只有 watch 明确开唤醒、未暂停、目标 DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥空闲、且存在未读新事项（task 按阻塞 episode、handoff 按邀请 id 去重）才唤醒；写后立即评估，入队前复核有效性",
+    "规则：默认 wake=false（按来源独立；task --wake 不继承 handoff/review）；只有 watch 明确开唤醒、未暂停、目标 DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥空闲、且存在未读新事项（task 按阻塞 episode、handoff 按邀请 id、review 按 reviewId+seq 去重）才唤醒；写后立即评估，入队前复核有效性",
     "同一账号跨来源最多一个打开唤醒（合并提示）；自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项、不改 handoff 游标；空忙信号缺失/过期=未知（不唤醒，等补查）；已入队或结果未知不自动重发；失败按原因分流：明确欠费/硬额度/权限/参数/未知错误=failed(manual)（优先于限流；通用 Access denied 不判欠费），限流按 Retry-After/剩余冷却自动重试（等待字段与 400/401/403 分类分离；仅完整数值+秒/ms 单位，非法/不支持回退 60s，超大值上限 1h）、缺有效等待值至少 60s，明确未投递的临时故障 60s/5m/15m/30m+jitter（四次后 manual），可 notify retry 手动重试；held/结果未知/回复送达失败不算未投递；explain 是只读快照预测（不含未应用桥回执/claimed 恢复；--as 是本地账号选择、非身份鉴权；readOnly/deliveryAttempted=false），与真实投递不同；红点归原应用；serve/status 保持只读；微信机器人不用"
   ]
 }

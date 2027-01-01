@@ -1,0 +1,16 @@
+{
+  "id": "resource",
+  "title": "资源占用",
+  "summary": "限时声明鼠标、浏览器、工作区，查询冲突、续期与释放",
+  "entry": "cli.mjs",
+  "aliases": [
+    "资源",
+    "占用"
+  ],
+  "default": false,
+  "help": [
+    "claim mouse|browser|workspace [目录] [--ttl 秒] [--reason 用途]",
+    "list · show <资源> [目录] · renew <租约ID> [--ttl 秒] · release <租约ID>",
+    "默认 900 秒，过期自动释放。协作声明，不控制操作系统。"
+  ]
+}

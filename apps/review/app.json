@@ -1,0 +1,18 @@
+{
+  "id": "review",
+  "title": "审查",
+  "summary": "逐条记录复现步骤、建议与版本，提交复核、通过、重开、汇总报告",
+  "entry": "cli.mjs",
+  "aliases": [
+    "审查",
+    "复核"
+  ],
+  "default": false,
+  "help": [
+    "add <标题> --to <修复人> --severity P0|P1|P2|P3 --repro <步骤> --suggestion <建议> (--commit 提交ID | --snapshot 快照引用) [--project 项目] [--task 任务]",
+    "submit / pass / reopen <ID> --seq <序号> --note <说明>（submit 另需版本）",
+    "show <ID> · list [--status open|pending|passed] · report [--project 项目] [--task 任务]",
+    "无筛选 list 清本人审查未读。watch add review 默认静默，watch on review 启用待复核唤醒。"
+  ],
+  "unread": "unread.mjs"
+}

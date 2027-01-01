@@ -18,7 +18,7 @@ import { readQuietConfig, writeQuietConfig, inQuietWindow, queueQuietMessage, pa
 import {
   COLLAB_DIR, INBOX_PATH, ROOMS_PATH,
   OWNER_TO_ROOM_PREFIX,
-  collabLineCount, finishDelivery, resolveDeliveryTarget, ensureOwnerToRoom,
+  finishDelivery, resolveDeliveryTarget, ensureOwnerToRoom,
 } from '../../core/transport.mjs';
 import { dmTextRecordFor } from '../../core/dm-records.mjs';
 
@@ -549,7 +549,6 @@ async function cmdToOwner(accounts, bridge, flags, pos) {
   fs.mkdirSync(DM_DIR, { recursive: true });
   fs.mkdirSync(COLLAB_DIR, { recursive: true });
   fs.appendFileSync(dmFile, JSON.stringify(record) + '\n');
-  const before = collabLineCount();
   fs.appendFileSync(INBOX_PATH, JSON.stringify(entry) + '\n');
   console.log(sender.nickname + ' → 主人：');
   for (const line of text.split('\n')) console.log('  ' + line);
@@ -560,7 +559,7 @@ async function cmdToOwner(accounts, bridge, flags, pos) {
   console.log('    房间 ' + bridge.collabRoom + ' · 会话 ' + bridge.wechatSessionId);
   console.log('    @' + bridge.collabAlias + ' ' + prefix + '<正文>' + (images.length ? '（+ ' + images.length + ' 张图片附件）' : ''));
   console.log('');
-  await finishDelivery(entry.id, before, '  ✔ 已从收件箱取走（dsh-collab 在跑）→ 投进微信机器人会话；她的回答会经 dsh-im 发到主人微信。');
+  await finishDelivery(entry.id, '  ✔ 已从收件箱取走（dsh-collab 在跑）；等待投进微信机器人会话的本条目回执…');
   if (images.length) {
     let results;
     try { results = await sendWeixinImages(images); }
@@ -646,7 +645,6 @@ async function cmdOwnerTo(accounts, flags, pos) {
     expected: { room: roomId, account: target.id, member: route.member },
   };
   fs.appendFileSync(dmFile, JSON.stringify(record) + '\n');
-  const before = collabLineCount();
   fs.appendFileSync(INBOX_PATH, JSON.stringify(entry) + '\n');
   console.log('主人 → ' + target.nickname + '：');
   for (const line of text.split('\n')) console.log('  ' + line);
@@ -657,7 +655,7 @@ async function cmdOwnerTo(accounts, flags, pos) {
   console.log('  投递方式 → ' + route.kind + ' · ' + route.desc);
   console.log('  交给 dsh-collab → ' + INBOX_PATH + '  · 房间 ' + roomId);
   console.log('');
-  await finishDelivery(entry.id, before, '  ✔ 已从收件箱取走（dsh-collab 在跑）→ 投给 ' + target.nickname + '；它要用 to-owner 回主人。');
+  await finishDelivery(entry.id, '  ✔ 已从收件箱取走（dsh-collab 在跑）；等待投给 ' + target.nickname + ' 的本条目回执…');
 }
 
 // ── dm-to（成员之间私聊）─────────────────────────────────
@@ -713,7 +711,6 @@ async function cmdDmTo(accounts, flags, pos) {
   fs.mkdirSync(COLLAB_DIR, { recursive: true });
   try { ensureOwnerToRoom(target, route.member); } catch (e) { fail(e && e.message ? e.message : String(e)); }
   fs.appendFileSync(file, JSON.stringify(record) + '\n');
-  const before = collabLineCount();
   fs.appendFileSync(INBOX_PATH, JSON.stringify(entry) + '\n');
   console.log(sender.nickname + ' → ' + target.nickname + '：');
   for (const line of text.split('\n')) console.log('  ' + line);
@@ -722,7 +719,7 @@ async function cmdDmTo(accounts, flags, pos) {
   console.log('  投递方式 → ' + route.kind + ' · ' + route.desc);
   console.log('  交给 dsh-collab → ' + INBOX_PATH + '  · 房间 ' + roomId);
   console.log('');
-  await finishDelivery(entry.id, before, '  ✔ 已从收件箱取走（dsh-collab 在跑）→ 投给 ' + target.nickname + '；它要用 dm-to 回 ' + sender.nickname + '。');
+  await finishDelivery(entry.id, '  ✔ 已从收件箱取走（dsh-collab 在跑）；等待投给 ' + target.nickname + ' 的本条目回执…');
 }
 
 // ── moments（朋友圈；不打扰：不发通知、不写 inbox、不叫醒任何人）──────

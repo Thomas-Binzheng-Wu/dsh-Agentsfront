@@ -1,4 +1,4 @@
-// apps/notify/lib.mjs —— 通知中心（来源 task blocked + handoff 邀请；目标 DSH 主会话 / Codex 线程）
+// apps/notify/lib.mjs —— 通知中心（来源 task blocked + handoff 邀请 + review 待复核；目标 DSH 主会话 / Codex 线程）
 // 数据：data/notify/state.json；锁：data/notify/notify.lock（写后评估、clock 补查、list 读取共用）
 // 可重查状态 -> 空闲时一次唤醒：原应用（task/handoff）仍是唯一真相；唤醒只是提示去 notify list 拉当前有效事项。
 import fs from 'node:fs'
@@ -10,6 +10,7 @@ import { loadAccounts } from '../../core/accounts.mjs'
 import * as T from '../task/lib.mjs'
 import * as H from '../handoff/lib.mjs'
 import * as W from '../watch/lib.mjs'
+import { collectReviewItems } from '../review/lib.mjs'
 import { codexActivityFor } from './codex-activity.mjs'
 import { INBOX_PATH, COLLAB_DIR, ROOMS_PATH, resolveDeliveryTarget, ensureOwnerToRoom } from '../../core/transport.mjs'
 import { workRuntimeFor, readWorkState, isPresenceMember } from '../../core/presence.mjs'
@@ -492,12 +493,33 @@ export function collectHandoffItems(account, board, { accounts = null, now = Dat
   return items.sort((a, b) => String(a.deliveredAt || '').localeCompare(String(b.deliveredAt || '')) || String(a.handoffId).localeCompare(String(b.handoffId)))
 }
 
+// review 只读适配器：只返回当前本人仍可见、仍待复核的问题（任务板/项目权限由 review 自己复核）。
+// 审查数据坏时不拖垮其它来源的 list/sweep：按没有 review 待办处理（review list 仍会报它自己的错）。
+function collectReviewItemsSafe(account) {
+  let list
+  try { list = collectReviewItems(account) } catch { return [] }
+  if (!Array.isArray(list)) return []
+  const out = []
+  for (const it of list) {
+    if (!it || it.source !== 'review') continue
+    if (typeof it.reviewId !== 'string' || !it.reviewId) continue
+    if (!Number.isSafeInteger(it.seq) || it.seq < 1) continue
+    out.push({
+      source: 'review', reviewId: it.reviewId, seq: it.seq,
+      submittedAt: it.submittedAt || null, title: safe(it.title || ''),
+      taskId: it.taskId || null, projectId: it.projectId || null,
+    })
+  }
+  return out.sort((a, b) => String(a.submittedAt || '').localeCompare(String(b.submittedAt || '')) || a.reviewId.localeCompare(b.reviewId))
+}
+
 export function collectValidItems(account, board, { accounts = null, now = Date.now() } = {}) {
   const tasks = collectTaskItems(account, board)
   const handoffs = collectHandoffItems(account, board, { accounts, now })
-  const when = (it) => String(it.source === 'handoff' ? (it.deliveredAt || '') : (it.blockedAt || ''))
-  const order = { task: 0, handoff: 1 }
-  return [...tasks, ...handoffs].sort((a, b) => when(a).localeCompare(when(b)) || (order[a.source] - order[b.source]) || String(a.handoffId || a.taskId).localeCompare(String(b.handoffId || b.taskId)))
+  const reviews = collectReviewItemsSafe(account)
+  const when = (it) => String(it.source === 'handoff' ? (it.deliveredAt || '') : it.source === 'review' ? (it.submittedAt || '') : (it.blockedAt || ''))
+  const order = { task: 0, handoff: 1, review: 2 }
+  return [...tasks, ...handoffs, ...reviews].sort((a, b) => when(a).localeCompare(when(b)) || (order[a.source] - order[b.source]) || String(a.handoffId || a.taskId || a.reviewId).localeCompare(String(b.handoffId || b.taskId || b.reviewId)))
 }
 
 // known：按来源分组；兼容旧扁平格式 known[account][taskId]=episode（读时无损迁移到 task 组）。
@@ -506,15 +528,17 @@ function knownViewFor(state, accountId) {
   const cur = state && state.known && state.known[accountId]
   let task = {}
   let handoff = {}
+  let review = {}
   if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
     if (cur.task && typeof cur.task === 'object' && !Array.isArray(cur.task)) task = { ...cur.task }
     if (cur.handoff && typeof cur.handoff === 'object' && !Array.isArray(cur.handoff)) handoff = { ...cur.handoff }
+    if (cur.review && typeof cur.review === 'object' && !Array.isArray(cur.review)) review = { ...cur.review }
     for (const [key, val] of Object.entries(cur)) {
-      if (key === 'task' || key === 'handoff') continue
+      if (key === 'task' || key === 'handoff' || key === 'review') continue
       if (typeof val === 'number' || typeof val === 'string') task[key] = val
     }
   }
-  return { task, handoff }
+  return { task, handoff, review }
 }
 export function knownFor(state, accountId) {
   const view = knownViewFor(state, accountId)
@@ -524,10 +548,14 @@ export function knownFor(state, accountId) {
 }
 
 function itemStamp(it) {
-  return it.source === 'handoff' ? String(it.seq) : String(it.episode)
+  if (it.source === 'handoff') return String(it.seq)
+  if (it.source === 'review') return String(it.seq)
+  return String(it.episode)
 }
 function knownStamp(known, it) {
-  return it.source === 'handoff' ? known.handoff[it.handoffId] : known.task[it.taskId]
+  if (it.source === 'handoff') return known.handoff[it.handoffId]
+  if (it.source === 'review') return (known.review || {})[it.reviewId]
+  return known.task[it.taskId]
 }
 function isKnownItem(known, it) {
   return String(knownStamp(known, it)) === itemStamp(it)
@@ -540,6 +568,9 @@ function sameItems(a, b) {
   const norm = (x) => JSON.stringify((Array.isArray(x) ? x : []).map((it) => (it.source === 'handoff' ? {
     source: 'handoff', handoffId: it.handoffId, seq: it.seq, from: it.from, taskId: it.taskId, taskSeq: it.taskSeq,
     title: it.title, deliveredAt: it.deliveredAt, expiresAt: it.expiresAt, status: it.status,
+  } : it.source === 'review' ? {
+    source: 'review', reviewId: it.reviewId, seq: it.seq, submittedAt: it.submittedAt,
+    title: it.title, taskId: it.taskId, projectId: it.projectId,
   } : {
     source: 'task', taskId: it.taskId, episode: it.episode, reason: it.reason, title: it.title, taskSeq: it.taskSeq,
     assignee: it.assignee, blockedAt: it.blockedAt, status: it.status,
@@ -619,7 +650,7 @@ export function deliverWake(account, wake, { now = Date.now() } = {}) {
       '@' + nickname + ' 【Agents 前端 · 通知唤醒 ' + wake.id + '】',
       '有需要处理的待办（当前 ' + count + ' 项，以拉取时为准）。',
       '请运行：node "' + AGENT_CLI + '" notify list --as ' + account.id,
-      '查看当前有效事项（task blocked / handoff 邀请等；这会把这一个唤醒标为已读；已读不代表已处理，task/handoff 仍回原应用处理）。',
+      '查看当前有效事项（task blocked / handoff 邀请 / review 待复核等；这会把这一个唤醒标为已读；已读不代表已处理，task/handoff/review 仍回原应用处理）。',
       '这是 Agents 前端「通知」的唤醒，不是私聊或群聊；不要用 collab.mjs say 回复。',
     ].join('\n')
     const entry = {
@@ -853,6 +884,9 @@ export function evaluateNotify({ now: nowOpt = null, trigger = 'sweep', deliver 
       // 清理不再有效/不再可接手/自交接的 handoff known
       const validHandoffIds = new Set(allItems.filter((x) => x.source === 'handoff').map((x) => x.handoffId))
       for (const id of Object.keys(known.handoff)) if (!validHandoffIds.has(id)) delete known.handoff[id]
+      // 清理已通过/已重开/不再可见的 review known（同一问题重新提交会增加 seq，成为新事项）
+      const validReviewIds = new Set(allItems.filter((x) => x.source === 'review').map((x) => x.reviewId))
+      for (const id of Object.keys(known.review || {})) if (!validReviewIds.has(id)) delete known.review[id]
       let open = wakeOpenFor(state, account.id)
       // 已展示快照未决（claimed+pendingPull，尚未到结算条件）：不要用当前新项覆盖旧 wake.items；
       // 只有 notify list 再次展示时才更新快照/items。enqueued/unknown/failed 的 pending 已在上面的结算循环处理。
@@ -997,6 +1031,12 @@ export function notifyAfterHandoffChange() {
   catch (e) { return { ok: false, error: safe(e && e.message || e) } }
 }
 
+/** 写后立即评估（review CLI 调用：submit/pass/reopen；记录已落盘并释放锁后）。不抛错给调用方。 */
+export function notifyAfterReviewChange() {
+  try { return evaluateNotify({ trigger: 'review-write' }) }
+  catch (e) { return { ok: false, error: safe(e && e.message || e) } }
+}
+
 // ── 读取（list = 拉取当前有效事项；读取即确认已读） ──────────────────
 
 export function notifyList({ actor, now: nowOpt = null }) {
@@ -1079,6 +1119,7 @@ export function notifyList({ actor, now: nowOpt = null }) {
       const known = knownFor(state, actor.id)
       for (const it of items) {
         if (it.source === 'handoff') known.handoff[it.handoffId] = it.seq
+        else if (it.source === 'review') known.review[it.reviewId] = it.seq
         else known.task[it.taskId] = it.episode
       }
     }
@@ -1175,17 +1216,23 @@ export function notifyRetry({ actor, id, now: nowOpt = null }) {
 // 只读快照：不写 state/known/wake/seen，不 sweep，不写 inbox，不调用任何 CLI/桥。
 // 输出只含计数、ID、状态枚举与失败分类；不输出原始 error/history/标题/正文。
 
-const EXPLAIN_SOURCES = ['task', 'handoff']
+const EXPLAIN_SOURCES = ['task', 'handoff', 'review']
 const EXPLAIN_RECENT_MAX = 5
 const EXPLAIN_FAILURE_KINDS = new Set(['rate_limit', 'transient', 'manual', 'unknown-delivery'])
 const EXPLAIN_FAILURE_CATEGORIES = new Set(['arrearage', 'auth', 'parameter', 'quota', 'unknown', 'rate_limit', 'transient', 'unknown-delivery'])
 const EXPLAIN_TARGET_KINDS = new Set(['dsh', 'codex', 'qwen', 'antigravity'])
-const EXPLAIN_SOURCE_NAMES = new Set(['task', 'handoff', 'mixed'])
+const EXPLAIN_SOURCE_NAMES = new Set(['task', 'handoff', 'review', 'mixed'])
 
 function explainBriefItem(it) {
   if (!it || typeof it !== 'object') return null
   if (it.source === 'handoff') {
     return { source: 'handoff', handoffId: String(it.handoffId || ''), seq: Number(it.seq) || 0, taskId: String(it.taskId || '') }
+  }
+  if (it.source === 'review') {
+    return {
+      source: 'review', reviewId: String(it.reviewId || ''), seq: Number(it.seq) || 0,
+      taskId: it.taskId ? String(it.taskId) : null, projectId: it.projectId ? String(it.projectId) : null,
+    }
   }
   return { source: 'task', taskId: String(it.taskId || ''), episode: Number(it.episode) || 0 }
 }
@@ -1303,7 +1350,7 @@ export function notifyExplain({ actor, now = Date.now() }) {
   }
   const totals = {
     valid: allItems.length,
-    visible: sources.task.visible + sources.handoff.visible,
+    visible: EXPLAIN_SOURCES.reduce((n, source) => n + ((sources[source] && sources[source].visible) || 0), 0),
     remindable: items.length,
     fresh: fresh.length,
     known: items.length - fresh.length,

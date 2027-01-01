@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Agents 前端 · 通知中心（notify）—— task blocked / handoff 邀请；目标 DSH / Codex / Qwen / Antigravity
+// Agents 前端 · 通知中心（notify）—— task blocked / handoff 邀请 / review 待复核；目标 DSH / Codex / Qwen / Antigravity
 import { AGENT_CLI } from '../../core/paths.mjs'
 import { loadAccounts, findAccount, whoAmI } from '../../core/accounts.mjs'
 import * as L from './lib.mjs'
@@ -33,23 +33,23 @@ const DECISION_ZH = {
   none: '不投递',
 }
 const HELP = [
-  '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请；目标：DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）',
+  '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请 / review 待复核；目标：DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）',
   '',
   '用法：' + cli('notify <命令> [参数]'),
   '',
-  '  list [--json]             拉取我当前有效的待办（按已订阅来源：task blocked / handoff 邀请）',
+  '  list [--json]             拉取我当前有效的待办（按已订阅来源：task blocked / handoff 邀请 / review 待复核）',
   '                             读取即确认：把当前打开的唤醒标为已读，并确认已展示事项（已读≠处理完；不代替 handoff accept）',
   '  show <wakeId> [--json]    看一次唤醒的详情（接收账号本人或主人；只读）',
   '  sweep [--json]            手动补查一次（clock 每 15 秒也会跑）：清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒',
   '  retry <wakeId> [--json]   手动重试一个明确失败的唤醒（仅接收账号本人或主人；锁内重查订阅/有效项/忙闲/冷却；不恢复暂停订阅）',
-  '  explain [--json]          只读诊断（仅本人）：task/handoff 各自订阅与有效/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却、',
+  '  explain [--json]          只读诊断（仅本人）：task/handoff/review 各自订阅与有效/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却、',
   '                             以及「若此刻 sweep 会不会尝试投递」的预测；不 sweep、不改 known/seen/wake、不入队、不调 CLI、不露原始报错',
   '  stats [--days N] [--json] 只读统计（成员=本人；主人 --as owner=当前账号表无 kind 成员）：按账号/本地日统计尝试、重试、成功入队、失败分类、未知、已读、关闭、暂缓；',
   '                             默认最近 7 天（1–90）；优先 state.metrics（原分类、自动评估暂缓计数），未标记 counted 的旧 history/旧写者事件补计，counted history 做下界核对（缺桶补回并标覆盖不全）；非法日期键只报 invalid-date，合计溢出夹值；无可用 metrics 回退全部 history；不写状态、不读私聊、不露原始报错',
   '',
-  '规则：默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff）；原应用（任务板/交接单）管红点，notify 不新增未读；',
+  '规则：默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff/review）；原应用（任务板/交接单/审查）管红点，notify 不新增未读；',
   '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；',
-  '自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；',
+  '自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；review 只提醒待复核（pending）且仍可见的问题，reviewId+seq 去重（重新提交产生新 seq）；',
   '失败分类：明确欠费/硬额度/权限/参数/未知错误 → failed(manual)（优先于限流；通用 Access denied 不判欠费），等 notify retry；',
   '仅可恢复的速率限制按 Retry-After/剩余冷却（等待字段先与 400/401/403 分类分离；仅完整数值+秒/ms 单位，非法/不支持回退 60s，超大值上限 1h），缺有效等待值至少退避 60s；',
   '重试先锁内落盘 claimed+本次唯一 entryId/尝试时间/目标再入队（wakeId 稳定、retryCount 保留）；中断后只认本次 inbox 精确证据，无法确认→unknown 不重发；旧回执不串用；',
@@ -101,6 +101,11 @@ function itemLine(it) {
   if (it && it.source === 'handoff') {
     return '  · [handoff] ' + it.handoffId + ' · 邀请 ' + (it.fromName || it.from) + ' → 我 · 任务 ' + it.taskId + (it.title ? '「' + it.title + '」' : '') + ' · 有效至 ' + localTime(it.expiresAt) + '（' + cli('handoff show ' + it.handoffId) + ' / ' + cli('handoff accept ' + it.handoffId) + '）'
   }
+  if (it && it.source === 'review') {
+    return '  · [review] ' + it.reviewId + '@' + it.seq + ' · 待复核：' + (it.title || '') +
+      (it.taskId ? ' · 任务 ' + it.taskId : '') + (it.projectId ? ' · 项目 ' + it.projectId : '') +
+      '（' + cli('review show ' + it.reviewId) + ' / ' + cli('review pass ' + it.reviewId + ' --seq ' + it.seq + ' --note "<复核结果>"') + '）'
+  }
   const who = it.assignee ? (it.assigneeName || it.assignee) : '（未认领）'
   const why = String(it.reason || '').slice(0, 120)
   return '  · [task] ' + it.taskId + ' · 阻塞：' + why + ' — ' + it.title + '（负责 ' + who + '；负责人可处理' + (it.blockedBy ? '；由 ' + it.blockedBy + ' 标记' : '') + '；' + localTime(it.blockedAt) + '）'
@@ -116,13 +121,13 @@ function cmdList(accounts, argv) {
   const subDesc = subs.length ? subs.map((s) => s.source + ' ' + (s.wake ? 'wake=true' : 'wake=false') + (s.paused ? '（已暂停）' : '')).join(' · ') : '未订阅'
   console.log('通知 · ' + (caller.nickname || caller.id) + '（' + caller.id + '） · 当前待办 ' + out.count + ' 项（' + subDesc + '）')
   if (!subs.length) {
-    console.log('  还没订阅：先 ' + cli('watch add task --as ' + caller.id) + ' 或 ' + cli('watch add handoff --as ' + caller.id) + '（默认 wake=false，只看待办、不唤醒；要唤醒用 watch on <来源>）')
+    console.log('  还没订阅：先 ' + cli('watch add task --as ' + caller.id) + '、' + cli('watch add handoff --as ' + caller.id) + ' 或 ' + cli('watch add review --as ' + caller.id) + '（默认 wake=false，只看待办、不唤醒；要唤醒用 watch on <来源>）')
   }
   if (!out.items.length) console.log('  目前没有仍有效的待办。')
   else for (const it of out.items) console.log(itemLine(it))
   if (out.wake) {
     if (out.wake.state === 'read') {
-      console.log('  （本次查看已把唤醒 ' + out.wake.id + ' 标为已读：' + (STATE_ZH[out.wake.state] || out.wake.state) + '；已读不等于已处理：task 回任务板、handoff 回 handoff accept/return）')
+      console.log('  （本次查看已把唤醒 ' + out.wake.id + ' 标为已读：' + (STATE_ZH[out.wake.state] || out.wake.state) + '；已读不等于已处理：task 回任务板、handoff 回 handoff accept/return、review 回 review pass/reopen）')
     } else if (out.wake.state === 'claimed') {
       console.log('  （打开唤醒 ' + out.wake.id + ' 仍为 ' + (STATE_ZH[out.wake.state] || out.wake.state) + '：暂无本次投递证据，未标已读、不猜入队；等下一次补查恢复 enqueued 或转 unknown）')
     } else {
@@ -179,7 +184,9 @@ function cmdRetry(accounts, argv) {
 
 function explainItemLabel(it) {
   if (!it) return '?'
-  return it.source === 'handoff' ? 'handoff:' + it.handoffId + '@' + it.seq : 'task:' + it.taskId + '#' + it.episode
+  if (it.source === 'handoff') return 'handoff:' + it.handoffId + '@' + it.seq
+  if (it.source === 'review') return 'review:' + it.reviewId + '@' + it.seq
+  return 'task:' + it.taskId + '#' + it.episode
 }
 
 function explainWakeLine(w, { open = false } = {}) {
@@ -240,7 +247,7 @@ function cmdExplain(accounts, argv) {
     process.exitCode = 1
     return
   }
-  for (const source of ['task', 'handoff']) {
+  for (const source of ['task', 'handoff', 'review']) {
     const s = out.sources[source]
     console.log('  ' + source.padEnd(7) + ' ' + (s.subscribed ? '已订阅' : '未订阅') +
       ' · wake=' + (s.wake ? 'true' : 'false') + (s.subscribed ? ' · ' + (s.paused ? '已暂停' : '未暂停') : '') +
