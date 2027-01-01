@@ -44,6 +44,8 @@ const HELP = [
   '  retry <wakeId> [--json]   手动重试一个明确失败的唤醒（仅接收账号本人或主人；锁内重查订阅/有效项/忙闲/冷却；不恢复暂停订阅）',
   '  explain [--json]          只读诊断（仅本人）：task/handoff 各自订阅与有效/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却、',
   '                             以及「若此刻 sweep 会不会尝试投递」的预测；不 sweep、不改 known/seen/wake、不入队、不调 CLI、不露原始报错',
+  '  stats [--days N] [--json] 只读统计（成员=本人；主人 --as owner=当前账号表无 kind 成员）：按账号/本地日统计尝试、重试、成功入队、失败分类、未知、已读、关闭、暂缓；',
+  '                             默认最近 7 天（1–90）；优先 state.metrics（原分类、自动评估暂缓计数），未标记 counted 的旧 history/旧写者事件补计，counted history 做下界核对（缺桶补回并标覆盖不全）；非法日期键只报 invalid-date，合计溢出夹值；无可用 metrics 回退全部 history；不写状态、不读私聊、不露原始报错',
   '',
   '规则：默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff）；原应用（任务板/交接单）管红点，notify 不新增未读；',
   '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；',
@@ -51,15 +53,18 @@ const HELP = [
   '失败分类：明确欠费/硬额度/权限/参数/未知错误 → failed(manual)（优先于限流；通用 Access denied 不判欠费），等 notify retry；',
   '仅可恢复的速率限制按 Retry-After/剩余冷却（等待字段先与 400/401/403 分类分离；仅完整数值+秒/ms 单位，非法/不支持回退 60s，超大值上限 1h），缺有效等待值至少退避 60s；',
   '重试先锁内落盘 claimed+本次唯一 entryId/尝试时间/目标再入队（wakeId 稳定、retryCount 保留）；中断后只认本次 inbox 精确证据，无法确认→unknown 不重发；旧回执不串用；',
-  '明确未投递的临时故障退避 60s/5m/15m/30m + 抖动，四次后转 manual；held/结果未知/回复送达失败不算未投递；',
+  '明确未投递的临时故障退避 60s/5m/15m/30m + 抖动，重试 4 次后第 5 次失败转 manual；held/结果未知/回复送达失败不算未投递；',
   'notify list 不改 handoff 未读游标、不接手；已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读；微信机器人不用。',
-  'explain 是只读快照：不含尚未应用的桥回执及 claimed 恢复；--as 是现有本地账号选择（非身份鉴权）；不发消息、不写任何文件；预测只表示「按当前快照若 sweep 会尝试投递」，不等于实际已投递。',
+  'notify list 遇到 claimed：当前 entryId 有 inbox 证据先恢复 enqueued 再标已读；无证据不标已读/不猜入队，保留 claimed+deliveryUncertain+pendingPull（最近展示快照）；sweep 先结算已展示标记（证据到→read；到期无证据→按已展示终结旧 wake，不自动重投 A），再合并新项；未决不覆盖旧 items。list 与 sweep 共用桥回执判定：已有有效“未投递”失败先记 failed（pending 且失败→displayed-delivery-failed、不标 read），不靠 read 绕过。',
+  'explain 是只读快照：不含尚未应用的桥回执及 claimed 恢复；pendingPull 未决时预测等待已有打开唤醒（实际 sweep 冻结旧 items，不预测更新/关闭）；--as 是现有本地账号选择（非身份鉴权）；不发消息、不写任何文件；预测只表示「按当前快照若 sweep 会尝试投递」，不等于实际已投递。',
+  'stats 是只读统计：优先 state.metrics（原分类；忙/冷却暂缓只在自动评估计，手动 retry 被拒不计），未标记的旧 history 补计；无 metrics 回退 history（每唤醒最多 50 条、最多 300 条唤醒；v0.4.0 前重试可能缺 claimed；旧 failed 按当前规则重建）；分类合计与总数不一致只标 *-sum-mismatch（不覆盖原分类）；按本地日桶、不承诺精确 as-of；读 accounts 账号表决定范围；--as 是本地账号选择，不是身份鉴权。',
   '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话、Codex 线程或 Qwen/Antigravity 桥（不写私聊记录）。',
 ].join('\n')
 
 const BOOL = new Set(['json', 'help'])
 const SINGLE = new Set(['as'])
-function parseOpts(argv) {
+const STATS_SINGLES = new Set(['as', 'days'])
+function parseOpts(argv, { singles = SINGLE } = {}) {
   const out = { pos: [] }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -68,7 +73,7 @@ function parseOpts(argv) {
     if (m) {
       const name = m[1]; let val = m[2]
       if (BOOL.has(name)) { if (val !== undefined) fail('--' + name + ' 不带值。'); out[name] = true; continue }
-      if (SINGLE.has(name)) {
+      if (singles.has(name)) {
         if (val === undefined) { if (i + 1 >= argv.length) fail('--' + name + ' 后面缺值。'); val = argv[++i] }
         out[name] = val; continue
       }
@@ -115,7 +120,15 @@ function cmdList(accounts, argv) {
   }
   if (!out.items.length) console.log('  目前没有仍有效的待办。')
   else for (const it of out.items) console.log(itemLine(it))
-  if (out.wake) console.log('  （本次查看已把唤醒 ' + out.wake.id + ' 标为已读：' + (STATE_ZH[out.wake.state] || out.wake.state) + '；已读不等于已处理：task 回任务板、handoff 回 handoff accept/return）')
+  if (out.wake) {
+    if (out.wake.state === 'read') {
+      console.log('  （本次查看已把唤醒 ' + out.wake.id + ' 标为已读：' + (STATE_ZH[out.wake.state] || out.wake.state) + '；已读不等于已处理：task 回任务板、handoff 回 handoff accept/return）')
+    } else if (out.wake.state === 'claimed') {
+      console.log('  （打开唤醒 ' + out.wake.id + ' 仍为 ' + (STATE_ZH[out.wake.state] || out.wake.state) + '：暂无本次投递证据，未标已读、不猜入队；等下一次补查恢复 enqueued 或转 unknown）')
+    } else {
+      console.log('  （唤醒 ' + out.wake.id + ' 状态：' + (STATE_ZH[out.wake.state] || out.wake.state) + '；本次未标为已读，不会自动重发）')
+    }
+  }
 }
 
 function cmdShow(accounts, argv) {
@@ -252,6 +265,72 @@ function cmdExplain(accounts, argv) {
   if (d.wouldUpdateItems) console.log('  注意：打开唤醒的事项列表与当前快照不同；若 sweep 会先更新 items（不会因此重复投递）')
 }
 
+function statsCountsText(c) {
+  let s = '尝试 ' + c.attempts + (c.retries ? '（重试 ' + c.retries + '）' : '') +
+    ' · 成功入队 ' + c.enqueued + ' · 失败 ' + c.failed
+  const classes = Object.entries(c.failedByClass || {})
+  if (classes.length) s += '（' + classes.map(([k, v]) => k + ' ' + v).join('、') + '）'
+  s += ' · 未知 ' + c.unknown + ' · 已读 ' + c.read + ' · 关闭 ' + c.closed
+  s += ' · 暂缓 ' + (Number(c.deferred) || 0)
+  const reasons = Object.entries(c.deferredByReason || {})
+  if (reasons.length) s += '（' + reasons.map(([k, v]) => k + ' ' + v).join('、') + '）'
+  return s
+}
+
+function cmdStats(accounts, argv) {
+  const opts = parseOpts(argv, { singles: STATS_SINGLES })
+  if (opts.help) { console.log(HELP); return }
+  if (opts.pos.length) fail('用法：' + cli('notify stats [--days 7] [--json]'))
+  const caller = resolveCaller(accounts, opts, { allowOwner: true })
+  let days = L.STATS_DEFAULT_DAYS
+  if (opts.days !== undefined) {
+    const raw = String(opts.days).trim()
+    if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > L.STATS_MAX_DAYS) {
+      fail('--days 只能是 1–' + L.STATS_MAX_DAYS + ' 的整数（默认 ' + L.STATS_DEFAULT_DAYS + '）。')
+    }
+    days = Number(raw)
+  }
+  const out = L.notifyStats({ actor: caller, days })
+  if (opts.json) {
+    console.log(JSON.stringify(out, null, 2))
+    if (!out.ok) process.exitCode = 1
+    return
+  }
+  console.log('通知只读统计 · ' + (caller.nickname || caller.id) + '（' + caller.id + '） · ' +
+    (out.scope === 'all-members' ? '主人汇总当前成员' : '仅本人') +
+    ' · 最近 ' + out.range.days + ' 天（' + out.range.from + '..' + out.range.to + ' 本地日）')
+  console.log('  （不写状态、不读私聊、不输出原始报错；来源 state.json 的 metrics + 未标记 history；读 accounts 账号表决定范围）')
+  if (!out.ok) {
+    console.log('  ✖ ' + ((out.error && out.error.message) || '读不了数据'))
+    process.exitCode = 1
+    return
+  }
+  let empty = 0
+  for (const a of out.accounts) {
+    const dates = Object.keys(a.days).sort()
+    if (!dates.length) { empty++; continue }
+    console.log('  ' + (a.nickname || a.id) + '（' + a.id + '）')
+    for (const date of dates) console.log('    ' + date + '  ' + statsCountsText(a.days[date]))
+    console.log('    合计      ' + statsCountsText(a.totals))
+  }
+  if (empty) {
+    if (out.accounts.length <= 1) console.log('  最近 ' + out.range.days + ' 天没有记录。')
+    else console.log('  无记录：' + out.accounts.filter((a) => !Object.keys(a.days).length).map((a) => (a.nickname || a.id) + '（' + a.id + '）').join('、'))
+  }
+  if (out.scope === 'all-members') console.log('  全部合计：' + statsCountsText(out.totals))
+  if (out.metricsDegraded && out.metricsDegraded.length) {
+    const spots = out.metricsDegraded.map((d) => (d.account || 'metrics') + (d.date ? '/' + d.date : '')).slice(0, 5).join('、')
+    console.log('  覆盖不全：' + out.metricsDegraded.length + ' 个 metrics 位置异常（' + spots + (out.metricsDegraded.length > 5 ? ' …' : '') + '）；坏值已隔离，仅计入可读数值。')
+  }
+  if (out.metricsStartedAt || out.metricsStartedAtUnknown) {
+    const started = out.metricsStartedAt || '未知'
+    console.log('  说明：优先用 state.metrics 持久化计数（失败按原分类；忙/冷却暂缓只统计自动评估，手动 retry 被拒不计；记录起始 ' + started + '）；未标记 counted 的旧 history/旧写者事件补计；对 counted history 做下界核对（持久不足取 max+未标记，缺桶补回并标 metrics-below-history）；无可用 metrics 时回退全部 history（初始预领取 statsExclude 永不计）；非法日期键只报 invalid-date；合计溢出夹到 MAX_SAFE_INTEGER 标 overflow；写侧 +1 溢出同样夹值并标降级；分类合计与总数不一致标 *-sum-mismatch（不覆盖原分类）；旧 history 最多 ' + out.limits.historyMaxPerWake + ' 条/唤醒、' + out.limits.wakesMax + ' 条唤醒，且 v0.4.0 之前的重试可能未写 claimed history，旧日期 attempts 可能偏低；旧 failed 按当前规则从 history note 重建，不输出原文；按本地日桶、不承诺精确 as-of。')
+  } else {
+    console.log('  说明：尚无可用持久化计数（metrics）；全部按 state.json 保留的 history 回退（最多 ' + out.limits.historyMaxPerWake + ' 条/唤醒、' + out.limits.wakesMax + ' 条唤醒；初始预领取 statsExclude 不计；忙/冷却暂缓未记录；v0.4.0 之前的重试可能未写 claimed history，attempts 可能偏低；失败分类按当前规则从 history note 重建，不输出原文）；按本地日桶、不承诺精确 as-of。')
+  }
+  console.log('  --as 是现有本地账号选择，不是身份鉴权。')
+}
+
 const argv = process.argv.slice(2)
 const sub = argv[0]
 if (!sub || sub === 'help' || sub === '--help' || sub === '-h') { console.log(HELP); process.exit(0) }
@@ -263,5 +342,6 @@ try {
   else if (sub === 'sweep' || sub === 'tick') cmdSweep(accounts, rest)
   else if (sub === 'retry') cmdRetry(accounts, rest)
   else if (sub === 'explain') cmdExplain(accounts, rest)
+  else if (sub === 'stats') cmdStats(accounts, rest)
   else fail('不认识的 notify 子命令：' + sub + '\n用 ' + cli('notify help') + ' 看用法。')
 } catch (e) { fail(e && e.message ? e.message : String(e)) }

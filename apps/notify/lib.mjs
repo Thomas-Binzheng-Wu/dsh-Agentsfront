@@ -151,7 +151,7 @@ export function classifyFailureText(text, { confirmedNotDelivered = true } = {})
 }
 
 // 把失败写进 wake：manual 停住等 notify retry；rate_limit 按 Retry-After/剩余冷却；transient 60s/5m/15m/30m+jitter，四次后转 manual。
-function applyFailure(wake, cls, now, nowIso, { error } = {}) {
+function applyFailure(wake, cls, now, nowIso, { error, state } = {}) {
   wake.state = 'failed'
   wake.error = safe(error !== undefined ? error : wake.error || '')
   wake.updatedAt = nowIso
@@ -182,7 +182,188 @@ function applyFailure(wake, cls, now, nowIso, { error } = {}) {
   } else {
     wake.failureKind = 'manual'
   }
+  if (state && wake.account) recordFailureMetric(state, wake.account, now, kind, wake.failureCategory)
   return wake
+}
+
+// 轻量持久化计数（state.metrics，按账号/本地日）：给 notify stats 用，避免只依赖会被裁剪的 wake.history。
+// 新 history 事件带 counted:true（已计入 metrics）；初始预领取 claimed 带 statsExclude:true（永远不算尝试）。
+// 旧写者/旧版本未标记的 history 事件由 stats 作为“未覆盖旧事件”补计；没有 metrics 时 history 全量回退。
+const METRICS_VERSION = 1
+const METRICS_KEEP_BUCKETS = 120 // 每账号保留最近 120 个“有记录日期”桶（不是滚动 120 自然日）
+const DEFERRED_REASONS = new Set(['not-idle:busy', 'not-idle:unknown', 'not-idle:cooldown', 'not-idle:unsupported'])
+const METRIC_NUMERIC_KEYS = ['attempts', 'retries', 'enqueued', 'failed', 'unknown', 'read', 'closed', 'deferred']
+const METRIC_MAP_KEYS = ['failedByKind', 'failedByCategory', 'failedByClass', 'deferredByReason']
+const METRIC_KNOWN_KEYS = new Set([...METRIC_NUMERIC_KEYS, ...METRIC_MAP_KEYS, 'incomplete'])
+
+function metricIsNonNegSafeInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+}
+function metricMapKeyAllowed(mapName, key) {
+  const k = String(key)
+  if (mapName === 'failedByKind') return EXPLAIN_FAILURE_KINDS.has(k)
+  if (mapName === 'failedByCategory') return EXPLAIN_FAILURE_CATEGORIES.has(k)
+  if (mapName === 'failedByClass') {
+    const parts = k.split('/')
+    return parts.length === 2 && EXPLAIN_FAILURE_KINDS.has(parts[0]) && EXPLAIN_FAILURE_CATEGORIES.has(parts[1])
+  }
+  if (mapName === 'deferredByReason') return DEFERRED_REASONS.has(k)
+  return false
+}
+function metricMapSum(map) {
+  let sum = 0
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return 0
+  for (const v of Object.values(map)) {
+    if (!metricIsNonNegSafeInt(v)) continue
+    const next = sum + v
+    if (!Number.isSafeInteger(next)) return Number.MAX_SAFE_INTEGER
+    sum = next
+  }
+  return sum
+}
+// 写侧 +1：永不写出超过 MAX_SAFE_INTEGER 的数（否则下一轮会失真/被重置）；溢出夹值并标 incomplete。
+function metricIncValue(rec, key) {
+  if (!rec || typeof rec !== 'object') return false
+  const cur = metricIsNonNegSafeInt(rec[key]) ? rec[key] : 0
+  const next = cur + 1
+  if (!Number.isSafeInteger(next)) {
+    rec[key] = Number.MAX_SAFE_INTEGER
+    return false
+  }
+  rec[key] = next
+  return true
+}
+// 固定 schema 重建：缺字段补零（不算坏），非法数值/枚举键/未知字段丢弃并标记 incomplete。
+function normalizeMetricBucket(raw) {
+  const counts = statsEmptyCounts()
+  const issues = new Set()
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { counts, incomplete: true, issues: ['not-object'] }
+  }
+  for (const key of METRIC_NUMERIC_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue
+    if (metricIsNonNegSafeInt(raw[key])) counts[key] = raw[key]
+    else issues.add('bad-number:' + key)
+  }
+  for (const mapName of METRIC_MAP_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, mapName)) continue
+    const m = raw[mapName]
+    if (!m || typeof m !== 'object' || Array.isArray(m)) { issues.add('bad-map:' + mapName); continue }
+    for (const [key, val] of Object.entries(m)) {
+      if (!metricMapKeyAllowed(mapName, key)) { issues.add('bad-label:' + mapName); continue }
+      if (!metricIsNonNegSafeInt(val)) { issues.add('bad-value:' + mapName); continue }
+      counts[mapName][key] = (counts[mapName][key] || 0) + val
+    }
+  }
+  for (const key of Object.keys(raw)) {
+    if (!METRIC_KNOWN_KEYS.has(key)) issues.add('unknown-field')
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'incomplete')) {
+    if (raw.incomplete === true) issues.add('marked-incomplete')
+    else if (raw.incomplete !== false) issues.add('bad-field:incomplete')
+  }
+  // 分类合计与总数不一致只作提示（不改变原分类值，也不回退覆盖）；缺 map 时按补零结果会自然不一致。
+  for (const mapName of ['failedByKind', 'failedByCategory', 'failedByClass']) {
+    if (metricMapSum(counts[mapName]) !== counts.failed) issues.add(mapName + '-sum-mismatch')
+  }
+  if (metricMapSum(counts.deferredByReason) !== counts.deferred) issues.add('deferredByReason-sum-mismatch')
+  return { counts, incomplete: issues.size > 0, issues: [...issues] }
+}
+
+function ensureMetrics(state, nowMs) {
+  const m = state.metrics
+  const validShape = m && typeof m === 'object' && !Array.isArray(m) && m.version === METRICS_VERSION &&
+    m.accounts && typeof m.accounts === 'object' && !Array.isArray(m.accounts)
+  if (!validShape) {
+    const wasBad = !!(m && typeof m === 'object')
+    state.metrics = { version: METRICS_VERSION, startedAt: iso(nowMs), accounts: {} }
+    if (wasBad) state.metrics.incomplete = true
+  } else if (typeof m.startedAt !== 'string' || !Number.isFinite(Date.parse(m.startedAt))) {
+    // 不把损坏的 startedAt 重置成 now：保留旧桶，只标记起始时间未知；stats 按 history 标记去重，不靠时间分界。
+    m.startedAt = null
+    m.startedAtUnknown = true
+  }
+  return state.metrics
+}
+function pruneMetricsForAccount(metrics, accountId) {
+  const days = metrics.accounts[accountId]
+  if (!days || typeof days !== 'object' || Array.isArray(days)) return
+  const allKeys = Object.keys(days)
+  const invalid = allKeys.filter((key) => !statsIsValidDateKey(key))
+  if (invalid.length) {
+    for (const key of invalid) delete days[key]
+    metrics.invalidDates = true // 只存通用标记，不保存/输出非法键原文
+  }
+  const keys = allKeys.filter((key) => statsIsValidDateKey(key)).sort()
+  if (keys.length > METRICS_KEEP_BUCKETS) for (const key of keys.slice(0, keys.length - METRICS_KEEP_BUCKETS)) delete days[key]
+}
+function metricsBucket(state, accountId, nowMs) {
+  try {
+    const metrics = ensureMetrics(state, nowMs)
+    const date = statsDateKey(nowMs)
+    if (!date) return statsEmptyCounts()
+    let days = metrics.accounts[accountId]
+    if (days === undefined) {
+      days = metrics.accounts[accountId] = {}
+    } else if (!days || typeof days !== 'object' || Array.isArray(days)) {
+      days = metrics.accounts[accountId] = {}
+      metrics.incomplete = true
+    }
+    let rec
+    const existing = days[date]
+    if (existing === undefined) rec = statsEmptyCounts()
+    else {
+      const norm = normalizeMetricBucket(existing)
+      rec = norm.counts
+      if (norm.incomplete) rec.incomplete = true
+    }
+    days[date] = rec
+    pruneMetricsForAccount(metrics, accountId)
+    return rec
+  } catch {
+    // 统计异常绝不能改投递结果：返回独立计数桶（丢掉本次统计但不抛出）。
+    return statsEmptyCounts()
+  }
+}
+function bumpMetric(state, accountId, nowMs, key, by = 1) {
+  if (!accountId) return null
+  const rec = metricsBucket(state, accountId, nowMs)
+  if (!rec) return null
+  if (!METRIC_NUMERIC_KEYS.includes(key)) return rec
+  const cur = metricIsNonNegSafeInt(rec[key]) ? rec[key] : 0
+  const add = metricIsNonNegSafeInt(by) ? by : 0
+  const next = cur + add
+  if (!Number.isSafeInteger(next)) {
+    rec[key] = Number.MAX_SAFE_INTEGER
+    rec.incomplete = true
+  } else rec[key] = next
+  return rec
+}
+function recordAttemptMetric(state, accountId, nowMs, { retry = false } = {}) {
+  bumpMetric(state, accountId, nowMs, 'attempts')
+  if (retry) bumpMetric(state, accountId, nowMs, 'retries')
+}
+function recordFailureMetric(state, accountId, nowMs, kind, category) {
+  const rec = metricsBucket(state, accountId, nowMs)
+  if (!rec) return null
+  const k = EXPLAIN_FAILURE_KINDS.has(kind) ? kind : 'manual'
+  const c = EXPLAIN_FAILURE_CATEGORIES.has(category) ? category : 'unknown'
+  const key = k + '/' + c
+  let ok = metricIncValue(rec, 'failed')
+  ok = metricIncValue(rec.failedByKind, k) && ok
+  ok = metricIncValue(rec.failedByCategory, c) && ok
+  ok = metricIncValue(rec.failedByClass, key) && ok
+  if (!ok) rec.incomplete = true
+  return rec
+}
+function recordDeferredMetric(state, accountId, nowMs, reason) {
+  const rec = metricsBucket(state, accountId, nowMs)
+  if (!rec) return null
+  const r = DEFERRED_REASONS.has(reason) ? reason : 'not-idle:unknown'
+  let ok = metricIncValue(rec, 'deferred')
+  ok = metricIncValue(rec.deferredByReason, r) && ok
+  if (!ok) rec.incomplete = true
+  return rec
 }
 
 function clearRetryState(wake) {
@@ -238,7 +419,8 @@ function withNotifyLock(fn) {
 
 function pushHistory(rec, action, note, at) {
   if (!Array.isArray(rec.history)) rec.history = []
-  rec.history.push({ at, action, ...(note ? { note: String(note).slice(0, 300) } : {}) })
+  // counted: true 表示这次事件已计入 state.metrics；stats 只把未标记的 history 当旧事件/旧写者补计。
+  rec.history.push({ at, action, ...(note ? { note: String(note).slice(0, 300) } : {}), counted: true })
   if (rec.history.length > HISTORY_MAX) rec.history = rec.history.slice(-HISTORY_MAX)
 }
 
@@ -489,7 +671,8 @@ function createWake(state, account, route, items, now) {
     entryId: 'notify-' + id,
     createdAt: at, claimedAt: at, enqueuedAt: null, readAt: null, closedAt: null, closeReason: null,
     error: null, updatedAt: at,
-    history: [{ at, action: 'claimed' }],
+    // 初始预领取只占位，不算投递尝试；真正尝试在 recheck 通过后记 metrics.attempts。
+    history: [{ at, action: 'claimed', statsExclude: true }],
   }
 }
 
@@ -537,6 +720,28 @@ function recheckForEnqueue(account, state, now, accounts = null) {
   return { ok: true, items, route: idle.route }
 }
 
+// 桥回执判定（只读 inbox-receipts；sweep step1b 与 notify list 共用同一套证据/时间判定）。
+// 只看当前 entryId 的最新回执，且回执时间不得早于本次投递尝试；返回 null、{ ok:true } 或 { notDelivered:true, error }。
+// held、回复送达失败、非 dispatch-failed、结果未知（未含“未投递”）都不算明确未投递，不自动重发。
+function bridgeReceiptVerdict(w) {
+  if (!w || !w.target || !BRIDGE_KINDS.has(w.target.kind)) return null
+  const r = latestReceiptForEntry(w.entryId)
+  if (!r) return null
+  const attemptAt = Date.parse(w.deliveryAttemptAt || w.enqueuedAt || w.createdAt || '')
+  const at = Date.parse(r.at || '')
+  if (!Number.isFinite(at)) return null
+  if (Number.isFinite(attemptAt) && at < attemptAt) return null
+  if (r.ok === true) return { ok: true }
+  if (r.reason === 'held') return null
+  // qwen/antigravity 桥会把接收者的回答回送给发送方；通知发送方是「Agents 前端」（不是账号），
+  // 回复送达失败时回执会写 ok:false，但消息本身已送达且对方已回答——不能当未投递重发。
+  if (/回复送达失败/.test(String(r.error || ''))) return null
+  if (r.reason !== 'dispatch-failed') return null
+  const errText = String(r.error || '')
+  if (!/未投递/.test(errText)) return null // 结果未知（如超时）不算未投递，不自动重发
+  return { notDelivered: true, error: safe(errText) }
+}
+
 /**
  * 评估通知：写操作后立即调用 / clock sweep 补查 / 手动 sweep。
  * - 同一账号同一来源最多一个打开唤醒（claimed/enqueued/failed/unknown）；打开期间新阻塞只更新 items；
@@ -544,8 +749,9 @@ function recheckForEnqueue(account, state, now, accounts = null) {
  * - 领取后先落盘 claimed，入队前再次复核（订阅/有效项/忙闲），失败则关闭且不写 inbox；
  * - enqueued / unknown 不自动重发；failed（明确未入队）在补查时可重试；stale claimed 无入队证据转 unknown。
  */
-export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = deliverWake, accounts = null } = {}) {
+export function evaluateNotify({ now: nowOpt = null, trigger = 'sweep', deliver = deliverWake, accounts = null } = {}) {
   return withNotifyLock(() => {
+    const now = nowOpt == null ? Date.now() : nowOpt
     const sres = readNotifyState()
     if (sres.error) throw new Error(sres.error)
     const state = sres.state
@@ -564,6 +770,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
       const present = inboxHasExactEntry(w.entryId)
       if (present) {
         w.state = 'enqueued'; w.enqueuedAt = w.enqueuedAt || nowIso; w.updatedAt = nowIso
+        bumpMetric(state, w.account, now, 'enqueued')
         pushHistory(w, 'enqueued', 'recovered: inbox entry present', nowIso)
         results.push({ account: w.account, action: 'recovered-enqueued', wakeId: w.id })
         continue
@@ -571,6 +778,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
       const at = Date.parse(w.claimedAt || w.createdAt || '')
       if (Number.isFinite(at) && now - at >= WAKE_STALE_MS) {
         w.state = 'unknown'; w.error = 'claimed but no enqueue evidence; 结果未知不自动重发'; w.updatedAt = nowIso
+        bumpMetric(state, w.account, now, 'unknown')
         pushHistory(w, 'unknown', w.error, nowIso)
         results.push({ account: w.account, action: 'unknown', wakeId: w.id })
       }
@@ -578,32 +786,55 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
     // 1b) 桥唤醒回执：入队后 dsh-collab 明确 dispatch-failed（非 held、且发生在最近一次投递尝试之后）→ 按原因分类
     for (const w of state.wakes) {
       if (!w || w.state !== 'enqueued') continue
-      if (!w.target || !BRIDGE_KINDS.has(w.target.kind)) continue
-      const r = latestReceiptForEntry(w.entryId)
-      if (!r) continue
-      const attemptAt = Date.parse(w.deliveryAttemptAt || w.enqueuedAt || w.createdAt || '')
-      const at = Date.parse(r.at || '')
-      if (!Number.isFinite(at)) continue
-      if (Number.isFinite(attemptAt) && at < attemptAt) continue
-      if (r.ok === true) {
+      const verdict = bridgeReceiptVerdict(w)
+      if (!verdict) continue
+      if (verdict.ok === true) {
         // 明确成功才清跨尝试计数（enqueue 成功不算）
         if (w.retryCount || w.nextAttemptAt || w.failureKind || w.failureCategory) {
           clearRetryState(w); w.updatedAt = nowIso
         }
         continue
       }
-      if (r.reason === 'held') continue
-      // qwen/antigravity 桥会把接收者的回答回送给发送方；通知发送方是「Agents 前端」（不是账号），
-      // 回复送达失败时回执会写 ok:false，但消息本身已送达且对方已回答——不能当未投递重发。
-      if (/回复送达失败/.test(String(r.error || ''))) continue
-      if (r.reason !== 'dispatch-failed') continue
-      const errText = String(r.error || '')
-      if (!/未投递/.test(errText)) continue // 结果未知（如超时）不算未投递，不自动重发
-      w.error = safe(errText)
-      const cls = classifyFailureText(errText, { confirmedNotDelivered: true })
-      applyFailure(w, cls, now, nowIso)
+      w.error = verdict.error
+      const cls = classifyFailureText(verdict.error, { confirmedNotDelivered: true })
+      applyFailure(w, cls, now, nowIso, { state })
       pushHistory(w, 'failed', 'receipt(' + (w.failureKind || 'manual') + '): ' + w.error, nowIso)
       results.push({ account: w.account, action: 'failed-receipt', wakeId: w.id, error: w.error, failureKind: w.failureKind })
+    }
+    // 1c) 已展示标记（notify list 在 claimed 无本次证据时落 pendingPull）：把“已拉取”与“投递是否有证据”分开结算。
+    //     证据到达（step1 已恢复 enqueued）→ 清 deliveryUncertain、落实 read；
+    //     到期无证据（step1 已转 unknown）→ 保留 unknown 诊断，以“已展示”原因终结旧 wake，不自动重投已展示事项；
+    //     必须在逐账号合并新项之前处理，避免把 list 之后才出现的新事项并入旧 wake 而吞掉提醒。
+    for (const w of state.wakes) {
+      if (!w || !w.pendingPull) continue
+      if (w.state === 'enqueued') {
+        w.state = 'read'; w.readAt = nowIso; w.updatedAt = nowIso
+        delete w.deliveryUncertain; delete w.pendingPull
+        clearRetryState(w)
+        bumpMetric(state, w.account, now, 'read')
+        pushHistory(w, 'read', 'displayed; enqueue evidence recovered', nowIso)
+        results.push({ account: w.account, action: 'read', wakeId: w.id })
+      } else if (w.state === 'unknown') {
+        w.state = 'closed'; w.closedAt = nowIso; w.closeReason = 'displayed-no-delivery-evidence'; w.updatedAt = nowIso
+        delete w.pendingPull
+        w.deliveryUncertain = true // 已展示但投递证据始终未出现：保留诊断，不猜已入队
+        bumpMetric(state, w.account, now, 'closed')
+        pushHistory(w, 'closed', 'displayed-no-delivery-evidence', nowIso)
+        results.push({ account: w.account, action: 'closed', wakeId: w.id, reason: 'displayed-no-delivery-evidence' })
+      } else if (w.state === 'failed') {
+        w.state = 'closed'; w.closedAt = nowIso; w.closeReason = 'displayed-delivery-failed'; w.updatedAt = nowIso
+        delete w.pendingPull
+        w.deliveryUncertain = true
+        bumpMetric(state, w.account, now, 'closed')
+        pushHistory(w, 'closed', 'displayed-delivery-failed', nowIso)
+        results.push({ account: w.account, action: 'closed', wakeId: w.id, reason: 'displayed-delivery-failed' })
+      } else if (w.state === 'read' || w.state === 'closed') {
+        // 理论上 list 已在有证据时清掉标记；这里兜底清除已有结论上的残留。
+        delete w.pendingPull
+        if (w.state === 'read') delete w.deliveryUncertain
+        w.updatedAt = nowIso
+      }
+      // claimed 且无证据/未过期：保留 pendingPull，由下一次 step1 恢复或转 unknown 后再结算。
     }
     // 2) 逐账号（成员 Agent）评估
     for (const account of accountsList) {
@@ -623,7 +854,9 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
       const validHandoffIds = new Set(allItems.filter((x) => x.source === 'handoff').map((x) => x.handoffId))
       for (const id of Object.keys(known.handoff)) if (!validHandoffIds.has(id)) delete known.handoff[id]
       let open = wakeOpenFor(state, account.id)
-      if (open) {
+      // 已展示快照未决（claimed+pendingPull，尚未到结算条件）：不要用当前新项覆盖旧 wake.items；
+      // 只有 notify list 再次展示时才更新快照/items。enqueued/unknown/failed 的 pending 已在上面的结算循环处理。
+      if (open && !open.pendingPull) {
         if (!sameItems(open.items, items)) {
           open.items = items.map((x) => ({ ...x }))
           const ss = sourcesOf(items)
@@ -632,6 +865,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
         }
         if (!items.length) {
           open.state = 'closed'; open.closedAt = nowIso; open.closeReason = 'no-valid-items'; open.updatedAt = nowIso
+          bumpMetric(state, account.id, now, 'closed')
           pushHistory(open, 'closed', 'no-valid-items', nowIso)
           results.push({ account: account.id, action: 'closed', wakeId: open.id })
           open = null
@@ -642,6 +876,7 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
       if (!open) {
         const idle = targetIdleFor(account, now)
         if (idle.state !== 'idle') {
+          recordDeferredMetric(state, account.id, now, 'not-idle:' + idle.state)
           results.push({ account: account.id, action: 'deferred', reason: idle.state, error: idle.error || null })
           continue
         }
@@ -652,6 +887,8 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
         const recheck = recheckForEnqueue(account, state, now, accountsList)
         if (!recheck.ok) {
           wake.state = 'closed'; wake.closedAt = nowIso; wake.closeReason = 'recheck-failed:' + recheck.reason; wake.updatedAt = nowIso
+          bumpMetric(state, account.id, now, 'closed')
+          if (/^not-idle:/.test(recheck.reason)) recordDeferredMetric(state, account.id, now, recheck.reason)
           pushHistory(wake, 'closed', wake.closeReason, nowIso)
           results.push({ account: account.id, action: 'aborted', wakeId: wake.id, reason: recheck.reason })
           writeNotifyState(state)
@@ -663,9 +900,13 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
           wake.source = ss.source; wake.sources = ss.sources
         }
         wake.deliveryAttemptAt = nowIso
+        recordAttemptMetric(state, account.id, now)
+        pushHistory(wake, 'claimed', 'attempt', nowIso) // 正式尝试（第二次 claimed 写盘）；预领取那条 statsExclude 不算
+        writeNotifyState(state)
         try {
           const dr = deliver(account, wake, { now, accounts: accountsList })
           wake.state = 'enqueued'; wake.enqueuedAt = nowIso; wake.error = null; wake.updatedAt = nowIso
+          bumpMetric(state, account.id, now, 'enqueued')
           wake.failureKind = null; wake.failureCategory = null; wake.nextAttemptAt = null
           if (dr && dr.entryId) wake.entryId = dr.entryId
           if (dr && dr.target) wake.target = dr.target
@@ -674,11 +915,12 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
         } catch (e) {
           wake.error = safe(e && e.message || e)
           if (e && e.notDelivered === true) {
-            applyFailure(wake, classifyFailureText(wake.error, { confirmedNotDelivered: true }), now, nowIso)
+            applyFailure(wake, classifyFailureText(wake.error, { confirmedNotDelivered: true }), now, nowIso, { state })
             pushHistory(wake, 'failed', wake.error, nowIso)
             results.push({ account: account.id, action: 'failed', wakeId: wake.id, error: wake.error, failureKind: wake.failureKind })
           } else {
             wake.state = 'unknown'; wake.failureKind = null; wake.failureCategory = null; wake.nextAttemptAt = null; wake.updatedAt = nowIso
+            bumpMetric(state, account.id, now, 'unknown')
             pushHistory(wake, 'unknown', '投递结果未知：' + wake.error, nowIso)
             results.push({ account: account.id, action: 'unknown-delivery', wakeId: wake.id, error: wake.error })
           }
@@ -701,10 +943,12 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
             open.source = ss.source; open.sources = ss.sources
             // 先持久化 claimed（唯一 entryId/尝试时间/目标），再 append inbox；中断后按本次证据恢复。
             beginRetryAttempt(open, account, idle.route || recheck.route, nowIso)
+            recordAttemptMetric(state, account.id, now, { retry: true })
             writeNotifyState(state)
             try {
               const dr = deliver(account, open, { now, accounts: accountsList })
               open.state = 'enqueued'; open.enqueuedAt = nowIso; open.error = null; open.updatedAt = nowIso
+              bumpMetric(state, account.id, now, 'enqueued')
               open.nextAttemptAt = null; open.failureKind = null; open.failureCategory = null
               if (dr && dr.entryId) open.entryId = dr.entryId
               if (dr && dr.target) open.target = dr.target
@@ -713,17 +957,22 @@ export function evaluateNotify({ now = Date.now(), trigger = 'sweep', deliver = 
             } catch (e) {
               open.error = safe(e && e.message || e)
               if (e && e.notDelivered === true) {
-                applyFailure(open, classifyFailureText(open.error, { confirmedNotDelivered: true }), now, nowIso)
+                applyFailure(open, classifyFailureText(open.error, { confirmedNotDelivered: true }), now, nowIso, { state })
                 pushHistory(open, 'failed', open.error, nowIso)
                 results.push({ account: account.id, action: 'failed-retry', wakeId: open.id, error: open.error, failureKind: open.failureKind })
               } else {
                 open.state = 'unknown'; open.failureKind = null; open.failureCategory = null; open.nextAttemptAt = null; open.updatedAt = nowIso
+                bumpMetric(state, account.id, now, 'unknown')
                 pushHistory(open, 'unknown', '投递结果未知（retry）：' + open.error, nowIso)
                 results.push({ account: account.id, action: 'unknown-retry', wakeId: open.id, error: open.error })
               }
             }
             writeNotifyState(state)
+          } else if (/^not-idle:/.test(recheck.reason)) {
+            recordDeferredMetric(state, account.id, now, recheck.reason)
           }
+        } else {
+          recordDeferredMetric(state, account.id, now, 'not-idle:' + idle.state)
         }
       }
     }
@@ -750,8 +999,9 @@ export function notifyAfterHandoffChange() {
 
 // ── 读取（list = 拉取当前有效事项；读取即确认已读） ──────────────────
 
-export function notifyList({ actor, now = Date.now() }) {
+export function notifyList({ actor, now: nowOpt = null }) {
   return withNotifyLock(() => {
+    const now = nowOpt == null ? Date.now() : nowOpt
     const sres = readNotifyState()
     if (sres.error) throw new Error(sres.error)
     const state = sres.state
@@ -767,9 +1017,62 @@ export function notifyList({ actor, now = Date.now() }) {
     const nowIso = iso(now)
     let wakeOut = null
     if (open) {
-      open.state = 'read'; open.readAt = nowIso; open.updatedAt = nowIso
-      clearRetryState(open)
-      pushHistory(open, 'read', 'notify list', nowIso)
+      let markRead = true
+      const snapshotPending = (w) => {
+        w.pendingPull = { at: nowIso, items: items.map((x) => ({ ...x })) }
+        w.items = items.map((x) => ({ ...x }))
+        if (items.length) {
+          const ss = sourcesOf(items)
+          w.source = ss.source; w.sources = ss.sources
+        }
+        w.updatedAt = nowIso
+      }
+      // 再次 list 展示当前事项时更新已展示快照与旧 wake.items（未决期间这是唯一更新点；sweep 不覆盖）。
+      if (open.pendingPull) snapshotPending(open)
+      if (open.state === 'claimed') {
+        if (inboxHasExactEntry(open.entryId)) {
+          // claimed 但本次 entryId 已有 inbox 证据（例：append 后结果保存失败）：先复用恢复逻辑，不能靠 read 猜入队。
+          open.state = 'enqueued'; open.enqueuedAt = open.enqueuedAt || nowIso; open.updatedAt = nowIso
+          delete open.deliveryUncertain
+          bumpMetric(state, open.account, now, 'enqueued')
+          pushHistory(open, 'enqueued', 'recovered by list: inbox entry present', nowIso)
+        } else {
+          // 没有本次证据：不标已读、不猜入队；保留 claimed 给下一次 sweep 恢复/转 unknown，只标覆盖不确定。
+          // pendingPull 持久化本次展示快照：未决期间 sweep 不会用后来出现的新事项覆盖旧 wake.items；再次 list 才更新。
+          markRead = false
+          open.deliveryUncertain = true
+          if (!open.pendingPull) snapshotPending(open)
+        }
+      }
+      // 与 sweep step1b 共用回执判定：任何将要标 read 的已入队唤醒（含上面刚恢复的 claimed）若已有
+      // 匹配本次 entryId/尝试时间的明确未投递回执，先落实 failed；list 只用现有回执、不 sweep/不投递/不重发。
+      if (markRead && open.state === 'enqueued') {
+        const verdict = bridgeReceiptVerdict(open)
+        if (verdict && verdict.notDelivered === true) {
+          open.error = verdict.error
+          const cls = classifyFailureText(verdict.error, { confirmedNotDelivered: true })
+          applyFailure(open, cls, now, nowIso, { state })
+          pushHistory(open, 'failed', 'receipt(' + (open.failureKind || 'manual') + '): ' + open.error, nowIso)
+          if (open.pendingPull) {
+            // 已展示过的旧 wake 与 sweep 路径一致：以“已展示后投递失败”终结，不靠 read 绕过失败。
+            open.state = 'closed'; open.closedAt = nowIso; open.closeReason = 'displayed-delivery-failed'; open.updatedAt = nowIso
+            delete open.pendingPull
+            open.deliveryUncertain = true
+            bumpMetric(state, open.account, now, 'closed')
+            pushHistory(open, 'closed', 'displayed-delivery-failed', nowIso)
+            markRead = false
+          }
+          // 无 pendingPull：先记 failed，再按 list 原有语义标 read（与先 sweep 后 list 结果一致）。
+        }
+      }
+      if (markRead) {
+        open.state = 'read'; open.readAt = nowIso; open.updatedAt = nowIso
+        delete open.deliveryUncertain
+        delete open.pendingPull
+        bumpMetric(state, actor.id, now, 'read')
+        clearRetryState(open)
+        pushHistory(open, 'read', 'notify list', nowIso)
+      }
       wakeOut = { ...open }
     }
     if (subs.length) {
@@ -811,8 +1114,9 @@ function recheckReasonText(reason) {
 }
 
 // 手动重试：仅接收账号本人或主人，只对明确失败的唤醒；锁内重查订阅（不恢复暂停）/有效项/忙闲/冷却。
-export function notifyRetry({ actor, id, now = Date.now() }) {
+export function notifyRetry({ actor, id, now: nowOpt = null }) {
   return withNotifyLock(() => {
+    const now = nowOpt == null ? Date.now() : nowOpt
     const sres = readNotifyState()
     if (sres.error) throw new Error(sres.error)
     const state = sres.state
@@ -825,34 +1129,45 @@ export function notifyRetry({ actor, id, now = Date.now() }) {
     if (!account || account.kind) throw new Error('接收账号不可用：' + wake.account)
     const nowIso = iso(now)
     const recheck = recheckForEnqueue(account, state, now, accountsList)
+    // 手动 retry 被忙/冷却拒绝不计 metrics.deferred（deferred 只统计自动评估），也不改 wake 状态。
     if (!recheck.ok) throw new Error('不能重试：' + recheckReasonText(recheck.reason))
     wake.items = recheck.items.map((x) => ({ ...x }))
     const ss = sourcesOf(wake.items)
     wake.source = ss.source; wake.sources = ss.sources
     // 与自动重试共用准备逻辑：锁内先落盘 claimed + 唯一 entryId/尝试时间/目标，再 append inbox。
     beginRetryAttempt(wake, account, recheck.route, nowIso)
+    recordAttemptMetric(state, wake.account, now, { retry: true })
     writeNotifyState(state)
+    let dr = null
+    let deliveryError = null
     try {
-      const dr = deliverWake(account, wake, { now })
-      wake.state = 'enqueued'; wake.enqueuedAt = nowIso; wake.error = null; wake.updatedAt = nowIso
-      wake.failureKind = null; wake.failureCategory = null; wake.nextAttemptAt = null
-      if (dr && dr.entryId) wake.entryId = dr.entryId
-      if (dr && dr.target) wake.target = dr.target
-      pushHistory(wake, 'enqueued', 'manual', nowIso)
-      writeNotifyState(state)
-      return { ...wake }
+      dr = deliverWake(account, wake, { now })
     } catch (e) {
-      wake.error = safe(e && e.message || e)
-      if (e && e.notDelivered === true) {
-        applyFailure(wake, classifyFailureText(wake.error, { confirmedNotDelivered: true }), now, nowIso)
+      deliveryError = e
+    }
+    if (deliveryError) {
+      wake.error = safe(deliveryError && deliveryError.message || deliveryError)
+      if (deliveryError && deliveryError.notDelivered === true) {
+        applyFailure(wake, classifyFailureText(wake.error, { confirmedNotDelivered: true }), now, nowIso, { state })
         pushHistory(wake, 'failed', 'manual retry: ' + wake.error, nowIso)
       } else {
         wake.state = 'unknown'; wake.failureKind = null; wake.failureCategory = null; wake.nextAttemptAt = null; wake.updatedAt = nowIso
+        bumpMetric(state, wake.account, now, 'unknown')
         pushHistory(wake, 'unknown', 'manual retry 结果未知：' + wake.error, nowIso)
       }
       writeNotifyState(state)
       throw new Error('重试失败：' + wake.error)
     }
+    // 投递已成功：后续若本地 state 保存失败，不当作投递失败/unknown；磁盘保留已落盘 claimed + 唯一 entryId，
+    // 由下一次 sweep 按 inbox 证据恢复 enqueued（metrics 的 attempts 已在投递前落盘）。
+    wake.state = 'enqueued'; wake.enqueuedAt = nowIso; wake.error = null; wake.updatedAt = nowIso
+    bumpMetric(state, wake.account, now, 'enqueued')
+    wake.failureKind = null; wake.failureCategory = null; wake.nextAttemptAt = null
+    if (dr && dr.entryId) wake.entryId = dr.entryId
+    if (dr && dr.target) wake.target = dr.target
+    pushHistory(wake, 'enqueued', 'manual', nowIso)
+    writeNotifyState(state)
+    return { ...wake }
   })
 }
 
@@ -882,6 +1197,7 @@ function explainTime(v) {
 function explainCloseReason(v) {
   if (typeof v !== 'string') return null
   if (v === 'no-valid-items') return v
+  if (v === 'displayed-no-delivery-evidence' || v === 'displayed-delivery-failed') return v
   if (/^recheck-failed:(read-watch|subscription-not-waking|read-board|no-valid-items|already-known)$/.test(v)) return v
   if (/^recheck-failed:not-idle:(idle|busy|unknown|cooldown|unsupported)$/.test(v)) return v
   return null
@@ -945,7 +1261,7 @@ export function notifyExplain({ actor, now = Date.now() }) {
     account: { id: actor.id, nickname: actor.nickname || actor.id },
     excludes: ['unapplied-bridge-receipts', 'claimed-recovery'],
     accountSelection: 'local --as account selection (not authentication)',
-    note: '只读快照预测：未 sweep、未写入 known/seen/wake、未入队、未投递；不含尚未应用的桥回执及 claimed 恢复；--as 只是现有本地账号选择，不是身份鉴权；实际投递由写后评估或 clock sweep 决定',
+    note: '只读快照预测：未 sweep、未写入 known/seen/wake、未入队、未投递；不含尚未应用的桥回执及 claimed 恢复；pendingPull 未决时 sweep 会冻结旧 wake.items，预测为 waiting-open-wake（不报 items-would-update/would-close）；--as 只是现有本地账号选择，不是身份鉴权；实际投递由写后评估或 clock sweep 决定',
   }
   const wres = W.readWatch()
   if (wres.error) return { ...base, ok: false, error: { code: 'read-watch', message: '读不了订阅数据' } }
@@ -994,15 +1310,21 @@ export function notifyExplain({ actor, now = Date.now() }) {
   }
 
   const open = wakeOpenFor(state, actor.id)
-  const openItemsDiffer = !!(open && !sameItems(open.items, items))
-  const wouldClose = !!(open && !items.length)
+  // pendingPull 未决时实际 sweep 会冻结旧 wake.items（不更新、不按当前空集关闭）；
+  // explain 的预测也必须以同一前提为准，否则会把“未决等待”误报成 would-update/would-close。
+  const pullPending = !!(open && open.pendingPull)
+  const openItemsDiffer = !!(open && !pullPending && !sameItems(open.items, items))
+  const wouldClose = !!(open && !pullPending && !items.length)
   let action = 'none'
   let reason = ''
   const reasons = []
   let wouldAttemptDelivery = false
   let retryAt = null
 
-  if (!wakeSources.size) {
+  if (pullPending) {
+    // 未决期间优先返回已有打开唤醒；当前有效/新项计数仍在 sources/totals 中如实给出。
+    action = 'waiting-open-wake'; reason = 'open-wake-' + open.state
+  } else if (!wakeSources.size) {
     if (wouldClose) { action = 'would-close'; reason = 'no-valid-items' }
     else if (!subs.length) { action = 'no-subscriptions'; reason = 'no-subscriptions' }
     else { action = 'not-waking'; reason = 'subscription-not-waking' }
@@ -1069,5 +1391,275 @@ export function notifyExplain({ actor, now = Date.now() }) {
       wouldUpdateItems: openItemsDiffer,
       openWakeId: open ? open.id : null,
     },
+  }
+}
+
+// ── 只读统计（notify stats）────────────────────────────────────────
+// 新日期优先用 state.metrics 持久化计数（准确、含忙/冷却暂缓）；有 metrics 之前的旧日期回退
+// state.json 保留的 wake.history（会截断、旧重试可能缺 claimed）。不写文件、不加锁、不读私聊、不输出原始报错/标题。
+
+export const STATS_DEFAULT_DAYS = 7
+export const STATS_MAX_DAYS = 90
+
+function statsEmptyCounts() {
+  return {
+    attempts: 0, retries: 0, enqueued: 0, failed: 0, unknown: 0, read: 0, closed: 0, deferred: 0,
+    failedByKind: {}, failedByCategory: {}, failedByClass: {}, deferredByReason: {},
+  }
+}
+function statsAddCounts(dst, src, overflow = null) {
+  if (!src || typeof src !== 'object') return dst
+  for (const key of METRIC_NUMERIC_KEYS) {
+    if (!metricIsNonNegSafeInt(src[key])) continue
+    const sum = dst[key] + src[key]
+    if (!Number.isSafeInteger(sum)) {
+      dst[key] = Number.MAX_SAFE_INTEGER
+      if (overflow) overflow.add(key)
+    } else dst[key] = sum
+  }
+  for (const mapName of METRIC_MAP_KEYS) {
+    const m = src[mapName]
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue
+    for (const [name, count] of Object.entries(m)) {
+      if (!metricMapKeyAllowed(mapName, name)) continue
+      if (!metricIsNonNegSafeInt(count)) continue
+      const sum = (dst[mapName][name] || 0) + count
+      if (!Number.isSafeInteger(sum)) {
+        dst[mapName][name] = Number.MAX_SAFE_INTEGER
+        if (overflow) overflow.add(mapName + ':' + name)
+      } else dst[mapName][name] = sum
+    }
+  }
+  return dst
+}
+function statsHasCounts(c) {
+  for (const key of ['attempts', 'retries', 'enqueued', 'failed', 'unknown', 'read', 'closed', 'deferred']) {
+    if (Number(c[key]) > 0) return true
+  }
+  for (const key of ['failedByKind', 'failedByCategory', 'failedByClass', 'deferredByReason']) {
+    if (Object.keys(c[key] || {}).length) return true
+  }
+  return false
+}
+function statsDateKey(ms) {
+  const d = new Date(ms)
+  if (!Number.isFinite(d.getTime())) return null
+  const p = (x) => String(x).padStart(2, '0')
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+}
+function statsIsValidDateKey(key) {
+  if (typeof key !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(key)) return false
+  const y = Number(key.slice(0, 4))
+  const m = Number(key.slice(5, 7))
+  const d = Number(key.slice(8, 10))
+  if (y < 1 || m < 1 || m > 12 || d < 1 || d > 31) return false
+  const dt = new Date(0)
+  dt.setHours(0, 0, 0, 0)
+  dt.setFullYear(y, m - 1, d)
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d
+}
+function statsFailureClass(note, wake) {
+  let cls = null
+  if (typeof note === 'string' && note) cls = classifyFailureText(note, { confirmedNotDelivered: true })
+  if ((!cls || (cls.kind === 'manual' && cls.category === 'unknown')) && !note && (wake.failureKind || wake.failureCategory)) {
+    cls = { kind: wake.failureKind || 'manual', category: wake.failureCategory || 'unknown' }
+  }
+  const kind = cls && EXPLAIN_FAILURE_KINDS.has(cls.kind) ? cls.kind : 'manual'
+  const category = cls && EXPLAIN_FAILURE_CATEGORIES.has(cls.category) ? cls.category : 'unknown'
+  return { kind, category }
+}
+function statsAccountDays(state, accountId, fromDate, toDate, { mode = 'unmarked' } = {}) {
+  const byDay = {}
+  for (const w of (state.wakes || [])) {
+    if (!w || w.account !== accountId) continue
+    for (const h of (Array.isArray(w.history) ? w.history : [])) {
+      if (!h || typeof h !== 'object') continue
+      if (h.statsExclude === true) continue // 新代码的初始预领取 claimed：永远不算投递尝试
+      if (mode === 'unmarked' && h.counted === true) continue // 已计入 metrics，避免与持久计数重复
+      if (mode === 'counted' && h.counted !== true) continue // 只统计新代码已标记 history（用于下界核对）
+      const t = Date.parse(h.at || '')
+      if (!Number.isFinite(t)) continue
+      const day = statsDateKey(t)
+      if (!day || day < fromDate || day > toDate) continue
+      const rec = byDay[day] || (byDay[day] = statsEmptyCounts())
+      if (h.action === 'claimed') {
+        rec.attempts += 1
+        if (h.note === 'retry attempt') rec.retries += 1
+      } else if (h.action === 'enqueued') rec.enqueued += 1
+      else if (h.action === 'failed') {
+        rec.failed += 1
+        const cls = statsFailureClass(h.note, w)
+        rec.failedByKind[cls.kind] = (rec.failedByKind[cls.kind] || 0) + 1
+        rec.failedByCategory[cls.category] = (rec.failedByCategory[cls.category] || 0) + 1
+        const key = cls.kind + '/' + cls.category
+        rec.failedByClass[key] = (rec.failedByClass[key] || 0) + 1
+      } else if (h.action === 'unknown') rec.unknown += 1
+      else if (h.action === 'read') rec.read += 1
+      else if (h.action === 'closed') rec.closed += 1
+    }
+  }
+  const days = {}
+  for (const date of Object.keys(byDay).sort()) days[date] = byDay[date]
+  return days
+}
+
+function statsMergedDays(state, accountId, { fromDate, toDate, metricsUsable, metrics }) {
+  const degraded = []
+  if (!metricsUsable) {
+    const all = statsAccountDays(state, accountId, fromDate, toDate, { mode: 'all' })
+    const days = {}
+    for (const date of Object.keys(all).sort()) if (statsHasCounts(all[date])) days[date] = all[date]
+    return { days, degraded }
+  }
+  const unmarked = statsAccountDays(state, accountId, fromDate, toDate, { mode: 'unmarked' })
+  const counted = statsAccountDays(state, accountId, fromDate, toDate, { mode: 'counted' })
+  const rawDays = metrics.accounts[accountId]
+  const metricDays = {}
+  if (rawDays !== undefined && (!rawDays || typeof rawDays !== 'object' || Array.isArray(rawDays))) {
+    degraded.push({ account: accountId, date: null, issues: ['invalid-account-days'] })
+  } else if (rawDays && typeof rawDays === 'object') {
+    let invalidDates = false
+    for (const date of Object.keys(rawDays)) {
+      if (!statsIsValidDateKey(date)) { invalidDates = true; continue } // 非法键丢弃，不带原文
+      if (date < fromDate || date > toDate) continue
+      const norm = normalizeMetricBucket(rawDays[date])
+      metricDays[date] = norm
+      if (norm.incomplete) degraded.push({ account: accountId, date, issues: norm.issues })
+    }
+    if (invalidDates) degraded.push({ account: accountId, date: null, issues: ['invalid-date'] })
+  }
+  const dates = new Set([...Object.keys(metricDays), ...Object.keys(unmarked), ...Object.keys(counted)])
+  const days = {}
+  for (const date of [...dates].sort()) {
+    if (!statsIsValidDateKey(date) || date < fromDate || date > toDate) continue
+    const u = unmarked[date] || statsEmptyCounts()
+    const c = counted[date] || statsEmptyCounts()
+    const norm = metricDays[date]
+    const m = norm ? norm.counts : statsEmptyCounts()
+    const merged = statsEmptyCounts()
+    const issues = new Set()
+    for (const key of METRIC_NUMERIC_KEYS) {
+      const base = Math.max(m[key], c[key])
+      if (c[key] > m[key]) issues.add('metrics-below-history:' + key)
+      const sum = base + u[key]
+      if (!Number.isSafeInteger(sum)) { merged[key] = Number.MAX_SAFE_INTEGER; issues.add('overflow:' + key) } else merged[key] = sum
+    }
+    // retained counted history 做下界：持久值不足用 history（同口径计数；failed 分类此时明确标 from-history）
+    const failedFromHistory = c.failed > m.failed
+    if (failedFromHistory) issues.add('metrics-below-history:failed')
+    const failedBase = failedFromHistory ? c : m
+    for (const mapName of METRIC_MAP_KEYS) {
+      const sources = mapName.startsWith('failed') ? [failedBase, u] : [m, u]
+      for (const src of sources) {
+        for (const [name, count] of Object.entries(src[mapName] || {})) {
+          if (!metricMapKeyAllowed(mapName, name) || !metricIsNonNegSafeInt(count)) continue
+          const sum = (merged[mapName][name] || 0) + count
+          if (!Number.isSafeInteger(sum)) { merged[mapName][name] = Number.MAX_SAFE_INTEGER; issues.add('overflow:' + mapName + ':' + name) } else merged[mapName][name] = sum
+        }
+      }
+    }
+    if (failedFromHistory) issues.add('failed-class-from-history')
+    if (issues.size) degraded.push({ account: accountId, date, issues: [...issues] })
+    if (statsHasCounts(merged)) days[date] = merged
+  }
+  return { days, degraded }
+}
+
+/**
+ * notify stats —— 只读统计（成员只看自己；主人 --as owner 看当前 accounts 表中全部无 kind 成员）。
+ * 优先用 state.metrics 持久化计数（原分类；含忙/冷却暂缓），未标记 counted 的旧 history/旧写者事件补计；
+ * 没有可用 metrics 时回退全部 history（statsExclude 永不计）。只读 state + accounts；不写文件、不取锁、不读 inbox/私聊。
+ * 按本地日整数桶统计，不承诺精确 as-of；bad metrics 桶隔离显示 metricsDegraded，统计异常不影响投递。
+ */
+export function notifyStats({ actor, now = Date.now(), days = STATS_DEFAULT_DAYS }) {
+  const n = Number(days)
+  if (!Number.isInteger(n) || n < 1 || n > STATS_MAX_DAYS) throw new Error('--days 只能是 1–' + STATS_MAX_DAYS + ' 的整数（默认 ' + STATS_DEFAULT_DAYS + '）')
+  const start = new Date(now)
+  start.setHours(0, 0, 0, 0)
+  start.setDate(start.getDate() - (n - 1))
+  const dateKeys = []
+  for (let i = 0; i < n; i++) {
+    const d = new Date(start.getTime())
+    d.setDate(start.getDate() + i)
+    dateKeys.push(statsDateKey(d.getTime()))
+  }
+  const scope = actor && actor.kind === 'owner' ? 'all-members' : 'self'
+  const base = {
+    ok: true,
+    readOnly: true,
+    snapshot: true,
+    at: iso(now),
+    account: { id: actor.id, nickname: actor.nickname || actor.id },
+    scope,
+    accountSelection: 'local --as account selection (not authentication)',
+    range: { days: n, from: dateKeys[0], to: dateKeys[dateKeys.length - 1], timezone: 'local' },
+  }
+  const sres = readNotifyState()
+  if (sres.error) return { ...base, ok: false, error: { code: 'read-notify-state', message: '读不了通知数据' } }
+  const accountsList = loadAccounts()
+  const members = accountsList.filter((a) => a && !a.kind)
+  let targets = scope === 'all-members' ? members : members.filter((a) => a && a.id === actor.id)
+  if (scope === 'self' && !targets.length && actor && !actor.kind) targets = [actor]
+  const accountsOut = []
+  const totals = statsEmptyCounts()
+  const rawMetrics = sres.state.metrics
+  const metricsUsable = !!(rawMetrics && typeof rawMetrics === 'object' && !Array.isArray(rawMetrics) &&
+    rawMetrics.version === METRICS_VERSION && rawMetrics.accounts &&
+    typeof rawMetrics.accounts === 'object' && !Array.isArray(rawMetrics.accounts))
+  const metrics = metricsUsable ? rawMetrics : null
+  const metricsStartRaw = metrics && typeof metrics.startedAt === 'string' ? Date.parse(metrics.startedAt) : NaN
+  const startedMs = Number.isFinite(metricsStartRaw) ? metricsStartRaw : null
+  const metricsStartedAtUnknown = !!(metricsUsable && startedMs === null)
+  const metricsDegraded = []
+  if (rawMetrics !== undefined && rawMetrics !== null && !metricsUsable) {
+    metricsDegraded.push({ account: null, date: null, issues: ['invalid-metrics-structure'] })
+  }
+  if (metricsUsable && metrics.incomplete === true) {
+    metricsDegraded.push({ account: null, date: null, issues: ['metrics-incomplete'] })
+  }
+  if (metricsUsable && metrics.invalidDates === true) {
+    metricsDegraded.push({ account: null, date: null, issues: ['invalid-date'] })
+  }
+  const fromDate = dateKeys[0]
+  const toDate = dateKeys[dateKeys.length - 1]
+  const globalOverflow = new Set()
+  for (const account of targets) {
+    const merged = statsMergedDays(sres.state, account.id, {
+      fromDate, toDate, metricsUsable, metrics,
+    })
+    const accountTotals = statsEmptyCounts()
+    const accountOverflow = new Set()
+    for (const c of Object.values(merged.days)) statsAddCounts(accountTotals, c, accountOverflow)
+    statsAddCounts(totals, accountTotals, globalOverflow)
+    accountsOut.push({ id: account.id, nickname: account.nickname || account.id, days: merged.days, totals: accountTotals })
+    metricsDegraded.push(...merged.degraded)
+    if (accountOverflow.size) {
+      metricsDegraded.push({ account: account.id, date: null, issues: [...accountOverflow].map((k) => 'overflow:' + k) })
+    }
+  }
+  if (globalOverflow.size) {
+    metricsDegraded.push({ account: null, date: null, issues: [...globalOverflow].map((k) => 'overflow:' + k) })
+  }
+  return {
+    ...base,
+    accounts: accountsOut,
+    totals,
+    metricsStartedAt: startedMs !== null ? iso(startedMs) : null,
+    metricsStartedAtUnknown,
+    metricsDegraded,
+    unavailable: metricsUsable
+      ? (startedMs !== null ? [] : ['busy-cooldown-deferrals-start-unknown'])
+      : ['busy-cooldown-deferrals'],
+    limits: {
+      basedOn: 'notify-state-metrics+history-reconciled',
+      historyMaxPerWake: HISTORY_MAX,
+      wakesMax: WAKES_MAX,
+      metricsKeepBuckets: METRICS_KEEP_BUCKETS,
+      failureClassSource: 'metrics-original-class; history-fallback-current-classifier',
+      legacyAttemptHistory: 'pre-v0.4.0-retry-paths-may-lack-claimed-events',
+      deferredScope: 'automatic-evaluations-only',
+      manualRetryDeniedNotDeferred: true,
+    },
+    note: '只读统计：优先用 state.metrics 持久化计数（失败按原分类；含忙/冷却暂缓），并用 retained counted history 做下界核对（持久值不足取 max(计数,同口径已标记历史)+未标记旧事件，标 metrics-below-history/覆盖不全；缺失桶可从 history 补回；失败类别回退时标 failed-class-from-history）；未标记 counted 的旧 history/旧写者事件补计；无可用 metrics 时回退全部 history（statsExclude 初始预领取永不计）；初始正式尝试在第二次 claimed 写盘时记 counted history。不写文件、不加锁、不读私聊/inbox，不输出原始报错/标题；读 accounts 账号表决定范围。忙/冷却暂缓只在自动评估时计，手动 retry 被拒不计；metricsStartedAt 之前未记录暂缓。旧 history 中 v0.4.0 前重试可能缺 claimed（旧日期 attempts 偏低），旧 failed 按当前规则从 note 重建（不输出原文）。计数溢出夹到 MAX_SAFE_INTEGER 并标 overflow；非法日期键丢弃只报 date:null/invalid-date。按本地日桶、不承诺精确 as-of；--as 是现有本地账号选择，不是身份鉴权',
   }
 }

@@ -1836,3 +1836,1081 @@ test('notify 并发：retry 与 sweep 双进程争抢只入队一次；新尝试
     assert.equal(env.inboxEntries().length, 2)
   } finally { env.cleanup() }
 })
+
+test('notify stats：只读按账号/天统计尝试/重试/成功入队/失败分类；owner 汇总；范围与隐私', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '统计任务', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    let w = env.notifyState().wakes[0]
+    fs.writeFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：请求超时' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.notifyState().wakes[0].failureKind, 'transient')
+    { const cur = env.notifyState(); cur.wakes[0].nextAttemptAt = new Date(Date.now() - 1000).toISOString(); env.writeNotifyState(cur) }
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    w = env.notifyState().wakes[0]
+    assert.equal(w.state, 'enqueued')
+    assert.equal(w.retryCount, 1)
+    // 第二次失败：欠费（history note 含原始报错+假密钥，stats 不得输出）
+    fs.appendFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：API Error: 400 Access denied, please make sure your account is in good standing；sk-STATS-SECRET' }) + '\n')
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(env.notifyState().wakes[0].failureKind, 'manual')
+    assert.equal(env.notifyState().wakes[0].failureCategory, 'arrearage')
+    const li = env.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    assert.equal(env.notifyState().wakes[0].state, 'read')
+
+    const before = snapshotTree(env.data)
+    const st = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(st.code, 0, st.out)
+    const j = st.json
+    assert.equal(j.ok, true)
+    assert.equal(j.readOnly, true)
+    assert.equal(j.scope, 'self')
+    assert.equal(j.range.days, 7)
+    assert.match(j.accountSelection, /not authentication/)
+    assert.deepEqual(j.unavailable, [])
+    assert.ok(j.metricsStartedAt, 'events should create metrics with startedAt')
+    assert.equal(j.limits.basedOn, 'notify-state-metrics+history-reconciled')
+    assert.deepEqual(j.metricsDegraded, [])
+    assert.equal(j.limits.legacyAttemptHistory, 'pre-v0.4.0-retry-paths-may-lack-claimed-events')
+    assert.equal(j.accounts.length, 1)
+    assert.equal(j.accounts[0].id, 'qwen')
+    const totals = j.accounts[0].totals
+    assert.equal(totals.attempts, 2)
+    assert.equal(totals.retries, 1)
+    assert.equal(totals.enqueued, 2)
+    assert.equal(totals.failed, 2)
+    assert.equal(totals.unknown, 0)
+    assert.equal(totals.read, 1)
+    assert.equal(totals.closed, 0)
+    assert.equal(totals.deferred, 0)
+    assert.deepEqual(totals.failedByKind, { transient: 1, manual: 1 })
+    assert.deepEqual(totals.failedByCategory, { transient: 1, arrearage: 1 })
+    assert.deepEqual(totals.failedByClass, { 'transient/transient': 1, 'manual/arrearage': 1 })
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    assert.ok(j.accounts[0].days[today], '今天的统计')
+    assert.equal(j.accounts[0].days[today].attempts, 2)
+    assert.equal(j.accounts[0].days[today].retries, 1)
+    assert.equal(j.accounts[0].days[today].read, 1)
+    const raw = JSON.stringify(j)
+    assert.ok(!raw.includes('sk-STATS-SECRET'), '不能露密钥')
+    assert.ok(!raw.includes('请求超时'), '不能露原始报错')
+    assert.ok(!raw.includes('Access denied'))
+    assert.ok(!raw.includes('good standing'))
+    assert.ok(!raw.includes('receipt('), '不能输出 history note')
+    const beforeText = snapshotTree(env.data)
+    const txt = env.notify(['stats', '--as', 'qwen'])
+    assert.equal(txt.code, 0, txt.out)
+    assert.match(txt.out, /通知只读统计/)
+    assert.match(txt.out, /仅本人/)
+    assert.match(txt.out, /尝试 2（重试 1）/)
+    assert.match(txt.out, /成功入队 2/)
+    assert.match(txt.out, /manual\/arrearage 1/)
+    assert.match(txt.out, /忙\/冷却暂缓/)
+    assert.match(txt.out, /v0\.4\.0 之前的重试可能未写 claimed history/)
+    assert.ok(!txt.out.includes('sk-STATS-SECRET'))
+    assert.ok(!txt.out.includes('请求超时'))
+    assert.ok(!txt.out.includes('Access denied'))
+    assertTreeUnchanged(snapshotTree(env.data), before)
+    assertTreeUnchanged(snapshotTree(env.data), beforeText)
+
+    // 主人汇总全部成员；成员只能看自己；机器人/不存在账号拒绝
+    const own = env.notifyJson(['stats', '--as', 'owner'])
+    assert.equal(own.code, 0, own.out)
+    assert.equal(own.json.scope, 'all-members')
+    const ownQwen = own.json.accounts.find((a) => a.id === 'qwen')
+    assert.deepEqual(ownQwen.totals, totals)
+    assert.equal(own.json.totals.attempts, 2)
+    assert.ok(own.json.accounts.some((a) => a.id === 'aheng'))
+    assert.ok(!own.json.accounts.some((a) => a.id === 'wechat' || a.id === 'owner'))
+    const selfOther = env.notifyJson(['stats', '--as', 'aheng'])
+    assert.equal(selfOther.code, 0, selfOther.out)
+    assert.equal(selfOther.json.scope, 'self')
+    assert.equal(selfOther.json.accounts.length, 1)
+    assert.equal(selfOther.json.accounts[0].id, 'aheng')
+    assert.equal(selfOther.json.totals.attempts, 0)
+    assert.ok(!JSON.stringify(selfOther.json).includes('"qwen"'))
+    assert.equal(env.notify(['stats', '--as', 'wechat']).code, 1)
+    assert.equal(env.notify(['stats', '--as', 'nobody']).code, 1)
+
+    // --days：10 天前的 retry claimed 事件在默认 7 天外、30 天内
+    const old = new Date()
+    old.setDate(old.getDate() - 10)
+    const oldDate = dateKey(old)
+    { const cur = env.notifyState(); cur.wakes[0].history.push({ at: old.toISOString(), action: 'claimed', note: 'retry attempt' }); env.writeNotifyState(cur) }
+    const d7 = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(d7.json.totals.attempts, 2, '默认 7 天不含 10 天前事件')
+    assert.equal(d7.json.totals.retries, 1)
+    assert.ok(!d7.json.accounts[0].days[oldDate])
+    const d30 = env.notifyJson(['stats', '--days', '30', '--as', 'qwen'])
+    assert.equal(d30.code, 0, d30.out)
+    assert.equal(d30.json.range.days, 30)
+    assert.equal(d30.json.totals.attempts, 3)
+    assert.equal(d30.json.totals.retries, 2)
+    assert.equal(d30.json.accounts[0].days[oldDate].attempts, 1)
+    assert.equal(d30.json.accounts[0].days[oldDate].retries, 1)
+    assert.equal(env.notify(['stats', '--days', '0', '--as', 'qwen']).code, 1)
+    assert.equal(env.notify(['stats', '--days', '91', '--as', 'qwen']).code, 1)
+    assert.equal(env.notify(['stats', '--days', 'abc', '--as', 'qwen']).code, 1)
+  } finally { env.cleanup() }
+})
+
+test('notify stats：持久化 metrics 记录忙/冷却暂缓；history 裁剪后新计数仍保留', () => {
+  const env = makeEnv()
+  try {
+    subscribeWake(env, 'qwen', true)
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+
+    // 还没有任何写入：没有 metrics，暂缓明确 unavailable（只读，不创建 state）
+    const legacy = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(legacy.code, 0, legacy.out)
+    assert.equal(legacy.json.metricsStartedAt, null)
+    assert.deepEqual(legacy.json.unavailable, ['busy-cooldown-deferrals'])
+
+    // 目标忙：写后评估产生 deferred（metrics），不建 wake
+    const lease = env.setBusy('qwen')
+    const t = env.taskJson(['add', '忙时统计', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    let st = env.notifyState()
+    assert.equal(st.wakes.length, 0)
+    assert.ok(st.metrics && st.metrics.startedAt, '状态里应有持久化 metrics/startedAt')
+    const firstDeferred = st.metrics.accounts.qwen[today].deferred
+    assert.ok(firstDeferred >= 1)
+    assert.equal(st.metrics.accounts.qwen[today].deferredByReason['not-idle:busy'], firstDeferred)
+
+    // 每次 sweep 仍忙 → 暂缓计数增加；stats 直接读取
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    let stats = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(stats.code, 0, stats.out)
+    assert.ok(stats.json.metricsStartedAt)
+    assert.deepEqual(stats.json.unavailable, [])
+    assert.equal(stats.json.totals.deferred, firstDeferred + 2)
+    assert.equal(stats.json.totals.deferredByReason['not-idle:busy'], firstDeferred + 2)
+    assert.match(env.notify(['stats', '--as', 'qwen']).out, /暂缓 \d+（not-idle:busy \d+）/)
+
+    // 空闲后补查：产生一次真实投递尝试/入队（metrics）
+    env.endWork('qwen', lease)
+    env.notifyJson(['sweep', '--as', 'qwen'])
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+    stats = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(stats.json.totals.attempts, 1)
+    assert.equal(stats.json.totals.enqueued, 1)
+    assert.equal(stats.json.totals.deferred, firstDeferred + 2)
+
+    // 清空 wake.history（模拟保留上限裁剪/历史损坏）：今日 metrics 计数仍完整保留
+    { const cur = env.notifyState(); for (const w of cur.wakes) w.history = []; env.writeNotifyState(cur) }
+    const afterTrim = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(afterTrim.code, 0, afterTrim.out)
+    assert.equal(afterTrim.json.totals.attempts, 1)
+    assert.equal(afterTrim.json.totals.enqueued, 1)
+    assert.equal(afterTrim.json.totals.deferred, firstDeferred + 2)
+    assert.equal(afterTrim.json.totals.deferredByReason['not-idle:busy'], firstDeferred + 2)
+  } finally { env.cleanup() }
+})
+
+test('notify stats：metrics+未标记旧 history 合并；初始预领取排除；startedAt 损坏不重复；无 metrics 回退', () => {
+  const env = makeEnv()
+  try {
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    const at = new Date().toISOString()
+    const metricsBucket = {
+      attempts: 0, retries: 0, enqueued: 1, failed: 0, unknown: 0, read: 0, closed: 0, deferred: 0,
+      failedByKind: {}, failedByCategory: {}, failedByClass: {}, deferredByReason: {},
+    }
+    env.writeNotifyState({
+      version: 1, lastSeq: 1, known: {}, lastSweepAt: null, lastError: null,
+      wakes: [{
+        id: 'wake-stats-mix', seq: 1, account: 'qwen', source: 'task', sources: ['task'], state: 'read',
+        target: { kind: 'qwen' }, entryId: 'notify-wake-stats-mix', createdAt: at,
+        history: [
+          { at, action: 'claimed', statsExclude: true }, // 新代码初始预领取：永不算尝试
+          { at, action: 'enqueued', counted: true }, // 已计入 metrics.enqueued=1，不能重复
+          { at, action: 'failed', note: '千问：[未投递] 限流：请求过于频繁' }, // 旧写者：未标记，应补计
+          { at, action: 'enqueued' }, // 旧写者：未标记
+          { at, action: 'read' }, // 旧写者：未标记
+          { at, action: 'closed' }, // 旧写者：未标记
+        ],
+      }],
+      metrics: {
+        version: 1,
+        // 故意把 startedAt 设到未来：stats 不能靠时间线去重，只能靠 counted/statsExclude 标记
+        startedAt: new Date(Date.now() + 100000).toISOString(),
+        accounts: { qwen: { [today]: metricsBucket } },
+      },
+    })
+    let s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.ok(s.json.metricsStartedAt)
+    assert.deepEqual(s.json.metricsDegraded, [])
+    assert.equal(s.json.totals.attempts, 0, '初始预领取 statsExclude 不算尝试')
+    assert.equal(s.json.totals.enqueued, 2, 'metrics 1 + 未标记旧 history 1；counted history 不重复')
+    assert.equal(s.json.totals.failed, 1)
+    assert.equal(s.json.totals.read, 1)
+    assert.equal(s.json.totals.closed, 1)
+    assert.equal(s.json.totals.failedByClass['rate_limit/rate_limit'], 1)
+
+    // startedAt 损坏：不重置成 now、不靠时间线；统计不重复
+    { const cur = env.notifyState(); cur.metrics.startedAt = 'not-a-date'; env.writeNotifyState(cur) }
+    s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.metricsStartedAt, null)
+    assert.equal(s.json.metricsStartedAtUnknown, true)
+    assert.equal(s.json.totals.enqueued, 2)
+    assert.equal(s.json.totals.failed, 1)
+    assert.equal(s.json.totals.read, 1)
+    assert.equal(s.json.totals.closed, 1)
+
+    // 没有 metrics：回退全部非 statsExclude 的 history（counted 也计入）；初始预领取仍排除
+    { const cur = env.notifyState(); delete cur.metrics; env.writeNotifyState(cur) }
+    s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.metricsStartedAt, null)
+    assert.ok(s.json.unavailable.includes('busy-cooldown-deferrals'))
+    assert.equal(s.json.totals.attempts, 0)
+    assert.equal(s.json.totals.enqueued, 2)
+    assert.equal(s.json.totals.failed, 1)
+    assert.equal(s.json.totals.read, 1)
+    assert.equal(s.json.totals.closed, 1)
+  } finally { env.cleanup() }
+})
+
+test('notify metrics：缺字段/坏标签/非法值不拖垮 sweep 与投递；stats 隔离坏桶并标覆盖不全', () => {
+  const env = makeEnv()
+  try {
+    subscribeWake(env, 'qwen', true)
+    const lease = env.setBusy('qwen')
+    const t = env.taskJson(['add', '损坏桶', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    let st = env.notifyState()
+    assert.ok(st.metrics && st.metrics.accounts.qwen[today], '忙时应该有 metrics 桶')
+    assert.ok(st.metrics.accounts.qwen[today].deferred >= 1)
+
+    // 缺 deferredByReason：busy sweep 仍要成功并补记
+    { const cur = env.notifyState(); delete cur.metrics.accounts.qwen[today].deferredByReason; env.writeNotifyState(cur) }
+    let sw = env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    st = env.notifyState()
+    assert.ok(st.metrics.accounts.qwen[today].deferredByReason['not-idle:busy'] >= 1)
+
+    env.endWork('qwen', lease)
+    assert.equal(env.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+    st = env.notifyState()
+    assert.equal(st.wakes.length, 1)
+    assert.equal(st.wakes[0].state, 'enqueued')
+
+    // 缺 failedByKind + 坏数值/坏标签/未知字段：stats 隔离坏桶，不把它们带入 JSON/文本
+    { const cur = env.notifyState(); const b = cur.metrics.accounts.qwen[today]
+      delete b.failedByKind; delete b.deferredByReason
+      b.attempts = 'BAD_VALUE'
+      b.failedByCategory = { BAD_LABEL: 9, arrearage: 2 }
+      b.failedByClass = { 'bad/label': 5 }
+      b.unknownExtra = 'BAD_EXTRA'
+      env.writeNotifyState(cur)
+    }
+    const s1 = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s1.code, 0, s1.out)
+    assert.ok(s1.json.metricsDegraded.length > 0, '坏桶要标覆盖不全')
+    const raw1 = JSON.stringify(s1.json)
+    assert.ok(!raw1.includes('BAD_LABEL') && !raw1.includes('BAD_VALUE') && !raw1.includes('BAD_EXTRA'))
+
+    // 明确未投递 + 欠费回执：applyFailure 的 metrics 落点不能因缺 failedByKind/坏值抛错
+    const w = env.notifyState().wakes[0]
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.appendFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] API Error: 400 Access denied, please make sure your account is in good standing' }) + '\n')
+    sw = env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'failed')
+    assert.equal(st.wakes[0].failureKind, 'manual')
+    assert.equal(st.wakes[0].failureCategory, 'arrearage')
+    const rawState = JSON.stringify(st)
+    assert.ok(!rawState.includes('BAD_LABEL') && !rawState.includes('BAD_VALUE') && !rawState.includes('BAD_EXTRA'), '写入时坏桶应被清洗')
+    const s2 = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s2.code, 0, s2.out)
+    assert.ok(s2.json.metricsDegraded.length > 0, '清洗后的 incomplete 标记继续显示覆盖不全')
+    assert.ok(s2.json.totals.failed >= 1)
+    assert.ok(s2.json.totals.failedByCategory.arrearage >= 1)
+    const txt = env.notify(['stats', '--as', 'qwen'])
+    assert.match(txt.out, /覆盖不全/)
+    assert.ok(!txt.out.includes('BAD_LABEL') && !txt.out.includes('BAD_VALUE'))
+  } finally { env.cleanup() }
+})
+
+test('notify stats：手动 retry 因忙被拒不计 deferred；startedAt 损坏写入不重置、不重复', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '手动拒绝', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const wakeId = env.notifyState().wakes[0].id
+    let w = env.notifyState().wakes[0]
+    const receipts = path.join(env.data, 'collab', 'inbox-receipts.jsonl')
+    fs.writeFileSync(receipts, JSON.stringify({ id: w.entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] Qwen Code 运行失败：API Error: 400 Access denied, please make sure your account is in good standing' }) + '\n')
+    assert.equal(env.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+    assert.equal(env.notifyState().wakes[0].state, 'failed')
+    const before = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(before.code, 0, before.out)
+    assert.equal(before.json.totals.attempts, 1)
+    assert.equal(before.json.totals.deferred, 0)
+
+    const lease = env.setBusy('qwen')
+    const denied = env.notify(['retry', wakeId, '--as', 'qwen'])
+    assert.equal(denied.code, 1)
+    assert.match(denied.out, /不空闲|冷却|不能重试/)
+    let after = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(after.json.totals.deferred, 0, '手动 retry 被拒不是自动暂缓，不计 deferred')
+    assert.equal(env.notifyState().wakes[0].state, 'failed', '被拒的手动 retry 不改状态')
+    env.endWork('qwen', lease)
+
+    // startedAt 损坏时下一次写入不重置为 now/不保留导致重复的旧分界；只标未知并保留旧桶
+    { const cur = env.notifyState(); cur.metrics.startedAt = 'BAD_STARTED_AT'; env.writeNotifyState(cur) }
+    const ok = env.notifyJson(['retry', wakeId, '--as', 'qwen'])
+    assert.equal(ok.code, 0, ok.out)
+    let st = env.notifyState()
+    assert.equal(st.metrics.startedAt, null)
+    assert.equal(st.metrics.startedAtUnknown, true)
+    after = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(after.code, 0, after.out)
+    assert.equal(after.json.metricsStartedAt, null)
+    assert.equal(after.json.metricsStartedAtUnknown, true)
+    assert.equal(after.json.totals.attempts, before.json.totals.attempts + 1)
+    assert.equal(after.json.totals.retries, before.json.totals.retries + 1)
+    assert.equal(after.json.totals.enqueued, before.json.totals.enqueued + 1)
+  } finally { env.cleanup() }
+})
+
+test('notify stats：非法日期键丢弃只报 date:null/invalid-date；不挤掉正常桶', () => {
+  const env = makeEnv()
+  try {
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    const nowIso = new Date().toISOString()
+    const emptyBucket = () => ({
+      attempts: 0, retries: 0, enqueued: 0, failed: 0, unknown: 0, read: 0, closed: 0, deferred: 0,
+      failedByKind: {}, failedByCategory: {}, failedByClass: {}, deferredByReason: {},
+    })
+    const todayBucket = emptyBucket()
+    todayBucket.attempts = 1
+    const days = { [today]: todayBucket, '2027-01-01_SENTINEL': { attempts: 88 }, '2027-13-01': null }
+    env.writeNotifyState({
+      version: 1, lastSeq: 1, known: {}, lastSweepAt: null, lastError: null, wakes: [],
+      metrics: { version: 1, startedAt: nowIso, accounts: { qwen: days } },
+    })
+    let s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.totals.attempts, 1, '非法键值不计入合计')
+    assert.ok(s.json.accounts[0].days[today])
+    const keys = Object.keys(s.json.accounts[0].days)
+    assert.ok(!keys.some((k) => k.includes('SENTINEL') || k === '2027-13-01'))
+    const raw = JSON.stringify(s.json)
+    assert.ok(!raw.includes('SENTINEL') && !raw.includes('2027-13-01'))
+    assert.ok(s.json.metricsDegraded.some((d) => d.date === null && d.issues.includes('invalid-date')))
+    const txt = env.notify(['stats', '--as', 'qwen'])
+    assert.ok(!txt.out.includes('SENTINEL') && !txt.out.includes('2027-13-01'))
+    assert.match(txt.out, /覆盖不全/)
+
+    // 120 个有效旧桶 + 今天 + 非法键 → 裁剪后保留今天、只留 120 个有效日期桶，非法键不挤掉正常桶
+    const days2 = { [today]: todayBucket }
+    for (let i = 1; i <= 120; i++) {
+      const d = new Date(); d.setDate(d.getDate() - i)
+      days2[dateKey(d)] = emptyBucket()
+    }
+    days2['2027-01-01_SENTINEL'] = { attempts: 88 }
+    days2['2027-13-01'] = null
+    const openAt = nowIso
+    env.writeNotifyState({
+      version: 1, lastSeq: 1, known: {}, lastSweepAt: null, lastError: null,
+      wakes: [{
+        id: 'wake-prune', seq: 1, account: 'qwen', source: 'task', sources: ['task'], state: 'enqueued',
+        target: { kind: 'qwen' }, entryId: 'notify-wake-prune', createdAt: openAt, enqueuedAt: openAt, items: [],
+        history: [{ at: openAt, action: 'claimed', statsExclude: true }, { at: openAt, action: 'claimed', note: 'attempt', counted: true }, { at: openAt, action: 'enqueued', counted: true }],
+      }],
+      metrics: { version: 1, startedAt: nowIso, accounts: { qwen: days2 } },
+    })
+    const li = env.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    const st = env.notifyState()
+    const bucketKeys = Object.keys(st.metrics.accounts.qwen)
+    assert.ok(bucketKeys.includes(today), '今天正常桶不能被非法键挤掉')
+    assert.ok(!bucketKeys.includes('2027-01-01_SENTINEL') && !bucketKeys.includes('2027-13-01'))
+    assert.equal(bucketKeys.length, 120)
+    assert.equal(st.metrics.invalidDates, true)
+    const s2 = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.ok(s2.json.metricsDegraded.some((d) => d.issues.includes('invalid-date') && d.date === null))
+    assert.ok(!JSON.stringify(s2.json).includes('SENTINEL'))
+  } finally { env.cleanup() }
+})
+
+test('notify stats：合计溢出夹到 MAX_SAFE_INTEGER 并标 overflow（总计不变 0）', () => {
+  const env = makeEnv()
+  try {
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    const yest = new Date(); yest.setDate(yest.getDate() - 1)
+    const yKey = dateKey(yest)
+    const bucket = (attempts) => ({
+      attempts, retries: 0, enqueued: 0, failed: 0, unknown: 0, read: 0, closed: 0, deferred: 0,
+      failedByKind: {}, failedByCategory: {}, failedByClass: {}, deferredByReason: {},
+    })
+    env.writeNotifyState({
+      version: 1, lastSeq: 0, known: {}, wakes: [], lastSweepAt: null, lastError: null,
+      metrics: { version: 1, startedAt: new Date().toISOString(), accounts: { qwen: { [yKey]: bucket(Number.MAX_SAFE_INTEGER), [today]: bucket(1) } } },
+    })
+    const s = env.notifyJson(['stats', '--days', '2', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.accounts[0].totals.attempts, Number.MAX_SAFE_INTEGER)
+    assert.equal(s.json.totals.attempts, Number.MAX_SAFE_INTEGER, '总计不能被溢出跳过成 0')
+    assert.ok(s.json.metricsDegraded.some((d) => (d.issues || []).some((i) => i.startsWith('overflow:attempts'))))
+  } finally { env.cleanup() }
+})
+
+test('notify stats：metrics 桶缺失时 counted history 补下界并标覆盖不全；初始正式尝试可回退', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '缺桶', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    let st = env.notifyState()
+    assert.ok(st.wakes[0].history.some((h) => h.action === 'claimed' && h.note === 'attempt' && h.counted === true), '初始正式尝试有 counted history')
+    assert.ok(st.wakes[0].history.some((h) => h.action === 'claimed' && h.statsExclude === true))
+
+    // 删除当天桶但保留 metrics 外壳：stats 应用 counted history 下界补回并标覆盖不全
+    { const cur = env.notifyState(); delete cur.metrics.accounts.qwen[today]; env.writeNotifyState(cur) }
+    let s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.totals.attempts, 1)
+    assert.equal(s.json.totals.enqueued, 1)
+    assert.ok(s.json.metricsDegraded.some((d) => (d.issues || []).some((i) => i.startsWith('metrics-below-history:'))))
+
+    // 之后 notify list 重建了当天桶（加 read）：历史 enqueued 不能因此变 0，仍由下界补回
+    const li = env.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    assert.ok(env.notifyState().metrics.accounts.qwen[today], 'list 触发重建当天桶')
+    s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.json.totals.attempts, 1)
+    assert.equal(s.json.totals.enqueued, 1)
+    assert.equal(s.json.totals.read, 1)
+    assert.ok(s.json.metricsDegraded.some((d) => (d.issues || []).some((i) => i.startsWith('metrics-below-history:'))))
+
+    // metrics 整块移除：回退全部 history（statsExclude 跳过；正式 claimed counted 计入）
+    { const cur = env.notifyState(); delete cur.metrics; env.writeNotifyState(cur) }
+    s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.metricsStartedAt, null)
+    assert.ok(s.json.unavailable.includes('busy-cooldown-deferrals'))
+    assert.equal(s.json.totals.attempts, 1)
+    assert.equal(s.json.totals.enqueued, 1)
+    assert.equal(s.json.totals.read, 1)
+  } finally { env.cleanup() }
+})
+
+test('notify list：claimed 有本次 entryId 证据先恢复 enqueued 再标已读；无证据只标不确定不猜入队', () => {
+  const env = makeEnv()
+  try {
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', 'list恢复', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    let st = env.notifyState()
+    const wakeId = st.wakes[0].id
+    // 模拟 append 成功但 enqueued 保存失败：磁盘 claimed + attempts=1，enqueued=0，history 无 enqueued
+    { const cur = env.notifyState(); const w = cur.wakes[0]
+      w.state = 'claimed'; w.enqueuedAt = null; w.history = w.history.filter((h) => h.action !== 'enqueued')
+      const b = cur.metrics.accounts.qwen[today]; b.enqueued = 0
+      env.writeNotifyState(cur)
+    }
+    assert.equal(env.notifyState().wakes[0].state, 'claimed')
+    const li = env.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'read')
+    assert.equal(st.metrics.accounts.qwen[today].enqueued, 1, '有证据先恢复 enqueued')
+    assert.equal(st.metrics.accounts.qwen[today].read, 1)
+    assert.equal(env.inboxEntries().length, 1, '不重复 append')
+    let s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.json.totals.enqueued, 1)
+    assert.equal(s.json.totals.read, 1)
+    assert.equal(s.json.totals.attempts, 1)
+    const events = st.wakes[0].history.map((h) => h.action)
+    assert.ok(events.indexOf('enqueued') >= 0 && events.indexOf('read') > events.indexOf('enqueued'))
+  } finally { env.cleanup() }
+
+  const env2 = makeEnv()
+  try {
+    env2.setIdle('qwen')
+    subscribeWake(env2, 'qwen', true)
+    const t = env2.taskJson(['add', 'list无证据', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env2.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    { const cur = env2.notifyState(); const w = cur.wakes[0]
+      w.state = 'claimed'; w.enqueuedAt = null; w.entryId = 'notify-missing-evidence'
+      w.history = w.history.filter((h) => h.action !== 'enqueued')
+      const p = (x) => String(x).padStart(2, '0'); const d = cur.metrics.accounts.qwen
+      for (const day of Object.values(d)) day.enqueued = 0
+      env2.writeNotifyState(cur)
+    }
+    const li = env2.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    const st = env2.notifyState()
+    assert.equal(st.wakes[0].state, 'claimed', '无证据不能靠 read 猜入队/已读')
+    assert.equal(st.wakes[0].deliveryUncertain, true)
+    assert.equal(st.wakes[0].readAt, null)
+    const s = env2.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.json.totals.read, 0)
+    const txt = env2.notify(['list', '--as', 'qwen'])
+    assert.match(txt.out, /暂无本次投递证据，未标已读、不猜入队/)
+  } finally { env2.cleanup() }
+})
+
+test('notify list：已展示标记与投递证据分开——A 不变不重发、A→B、A+B、迟到证据、未 list 的 unknown 保持原策略', () => {
+  const p = (x) => String(x).padStart(2, '0')
+  const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+  const today = dateKey(new Date())
+  const setup = () => {
+    const env = makeEnv()
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const a = env.taskJson(['add', '事项A', '--as', 'aheng', '--to', 'qwen']).json.task
+    const b = env.taskJson(['add', '事项B', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', a.id, '--reason', '缺A', '--as', 'aheng']).code, 0)
+    assert.equal(env.inboxEntries().length, 1)
+    return { env, a, b }
+  }
+  // 模拟 append 后结果保存失败/无证据：磁盘停 claimed + 正式尝试，指标里没有 enqueued。
+  const toClaimedNoEvidence = (env) => {
+    const cur = env.notifyState()
+    const w = cur.wakes[0]
+    w.state = 'claimed'; w.enqueuedAt = null; w.entryId = 'notify-missing-' + w.id
+    w.history = w.history.filter((h) => h.action !== 'enqueued')
+    w.claimedAt = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+    w.updatedAt = w.claimedAt
+    if (cur.metrics && cur.metrics.accounts.qwen && cur.metrics.accounts.qwen[today]) cur.metrics.accounts.qwen[today].enqueued = 0
+    env.writeNotifyState(cur)
+  }
+  const blockInBoard = (env, id) => {
+    const b = env.board()
+    const t = b.tasks.find((x) => x.id === id)
+    t.status = 'blocked'; t.blockedReason = '缺B'
+    if (!Array.isArray(t.history)) t.history = []
+    t.history.push({ at: new Date().toISOString(), by: 'aheng', byName: '阿衡', action: 'blocked', note: '缺B' })
+    env.writeBoard(b)
+  }
+  const finishInBoard = (env, id) => {
+    const b = env.board()
+    const t = b.tasks.find((x) => x.id === id)
+    t.status = 'done'; t.doneAt = new Date().toISOString(); t.blockedReason = null
+    env.writeBoard(b)
+  }
+
+  // 1) A 不变不重发；随后 A→B 直接切换（中间无空集 sweep），B 必须独立投递
+  {
+    const { env, a, b } = setup()
+    try {
+      toClaimedNoEvidence(env)
+      assert.equal(env.notifyJson(['list', '--as', 'qwen']).code, 0)
+      let st = env.notifyState()
+      assert.equal(st.wakes[0].state, 'claimed')
+      assert.ok(st.wakes[0].pendingPull && typeof st.wakes[0].pendingPull === 'object', 'list 无证据要持久化已展示快照')
+      assert.deepEqual(st.wakes[0].pendingPull.items.map((x) => x.taskId), [a.id])
+      assert.equal(st.wakes[0].deliveryUncertain, true)
+      let sw = env.notifyJson(['sweep', '--as', 'qwen'])
+      assert.equal(sw.code, 0, sw.out)
+      st = env.notifyState()
+      const old = st.wakes[0]
+      assert.equal(old.state, 'closed', '到期无证据要终结已展示的旧 wake')
+      assert.equal(old.closeReason, 'displayed-no-delivery-evidence')
+      assert.equal(old.pendingPull, undefined)
+      assert.equal(old.deliveryUncertain, true, '保留 unknown 投递不确定诊断')
+      const bucket = st.metrics.accounts.qwen[today]
+      assert.equal(bucket.read, 0, '无证据不记 read')
+      assert.equal(bucket.enqueued, 0)
+      assert.equal(bucket.unknown, 1)
+      assert.equal(bucket.closed, 1)
+      assert.equal(env.inboxEntries().length, 1)
+      sw = env.notifyJson(['sweep', '--as', 'qwen'])
+      assert.equal(sw.code, 0, sw.out)
+      st = env.notifyState()
+      assert.equal(st.wakes.length, 1, 'A 不变不新建/不重发')
+      assert.equal(env.inboxEntries().length, 1)
+      // 直接改板：A 完成、B 阻塞；不经过空集 sweep
+      finishInBoard(env, a.id)
+      blockInBoard(env, b.id)
+      sw = env.notifyJson(['sweep', '--as', 'qwen'])
+      assert.equal(sw.code, 0, sw.out)
+      st = env.notifyState()
+      assert.equal(st.wakes.length, 2, 'A→B 要新建唤醒，不能把 B 并入旧 wake')
+      const w2 = st.wakes.find((w) => w.id !== old.id)
+      assert.equal(w2.state, 'enqueued')
+      assert.deepEqual(w2.items.map((x) => x.taskId), [b.id])
+      assert.equal(env.inboxEntries().length, 2, 'B 独立投递一次')
+    } finally { env.cleanup() }
+  }
+
+  // 2) A+B：旧 wake 展示 A 后新增 B，先终结旧 wake，再只为 B 新建提醒（B 仍是新事项）
+  {
+    const { env, a, b } = setup()
+    try {
+      toClaimedNoEvidence(env)
+      assert.equal(env.notifyJson(['list', '--as', 'qwen']).code, 0)
+      assert.equal(env.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+      let st = env.notifyState()
+      assert.equal(st.wakes[0].state, 'closed')
+      blockInBoard(env, b.id)
+      const sw = env.notifyJson(['sweep', '--as', 'qwen'])
+      assert.equal(sw.code, 0, sw.out)
+      st = env.notifyState()
+      assert.equal(st.wakes.length, 2, 'A+B 新增 B 要能提醒')
+      const freshWake = st.wakes.find((w) => w.state === 'enqueued')
+      assert.ok(freshWake)
+      assert.deepEqual(freshWake.items.map((x) => x.taskId).sort(), [a.id, b.id].sort())
+      assert.equal(env.inboxEntries().length, 2)
+      assert.equal(st.known.qwen.task[b.id], undefined, '首次 list 之后来的 B 不能被当成已读')
+    } finally { env.cleanup() }
+  }
+
+  // 3) 迟到证据：sweep 先恢复 enqueued，再落实 read 并清 deliveryUncertain
+  {
+    const { env } = setup()
+    try {
+      toClaimedNoEvidence(env)
+      assert.equal(env.notifyJson(['list', '--as', 'qwen']).code, 0)
+      const cur = env.notifyState()
+      const entryId = cur.wakes[0].entryId
+      assert.equal(cur.wakes[0].deliveryUncertain, true)
+      fs.appendFileSync(path.join(env.data, 'collab', 'inbox.jsonl'),
+        JSON.stringify({ id: entryId, room: 'owner-to-qwen', at: new Date().toISOString() }) + '\n')
+      const sw = env.notifyJson(['sweep', '--as', 'qwen'])
+      assert.equal(sw.code, 0, sw.out)
+      const st = env.notifyState()
+      const w = st.wakes[0]
+      assert.equal(w.state, 'read', '迟到证据恢复后落实已展示已读')
+      assert.equal(w.deliveryUncertain, undefined, '证据到达后清除 deliveryUncertain')
+      assert.equal(w.pendingPull, undefined)
+      const bucket = st.metrics.accounts.qwen[today]
+      assert.equal(bucket.enqueued, 1)
+      assert.equal(bucket.read, 1)
+      assert.equal(bucket.unknown, 0)
+      assert.equal(bucket.closed, 0)
+      const s = env.notifyJson(['stats', '--as', 'qwen'])
+      assert.equal(s.code, 0, s.out)
+      assert.equal(s.json.totals.enqueued, 1)
+      assert.equal(s.json.totals.read, 1)
+    } finally { env.cleanup() }
+  }
+
+  // 4) 未 list 的 unknown 保持原策略：不结算已展示标记，B 仍并入旧 unknown（不新建）
+  {
+    const { env, a, b } = setup()
+    try {
+      toClaimedNoEvidence(env)
+      const sw = env.notifyJson(['sweep', '--as', 'qwen'])
+      assert.equal(sw.code, 0, sw.out)
+      let st = env.notifyState()
+      assert.equal(st.wakes[0].state, 'unknown', '没 list 过的 unknown 保持原策略')
+      assert.equal(st.wakes[0].pendingPull, undefined)
+      assert.equal(st.metrics.accounts.qwen[today].unknown, 1)
+      finishInBoard(env, a.id)
+      blockInBoard(env, b.id)
+      assert.equal(env.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+      st = env.notifyState()
+      assert.equal(st.wakes.length, 1)
+      assert.equal(st.wakes[0].state, 'unknown')
+      assert.equal(env.inboxEntries().length, 1, '未 list 的 unknown 不自动重发/不新建')
+    } finally { env.cleanup() }
+  }
+})
+
+test('notify metrics：写侧计数溢出夹到 MAX_SAFE_INTEGER 并标降级，不写出 9007199254740992', () => {
+  const env = makeEnv()
+  try {
+    env.setBusy('qwen')
+    subscribeWake(env, 'qwen', true)
+    const t = env.taskJson(['add', '写侧溢出', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', t.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    let st = env.notifyState()
+    assert.ok(st.metrics.accounts.qwen[today].deferred >= 1)
+    { const cur = env.notifyState(); const b = cur.metrics.accounts.qwen[today]
+      b.deferred = Number.MAX_SAFE_INTEGER
+      b.deferredByReason['not-idle:busy'] = Number.MAX_SAFE_INTEGER
+      env.writeNotifyState(cur)
+    }
+    for (let i = 0; i < 2; i++) {
+      const sw = env.notifyJson(['sweep', '--as', 'qwen'])
+      assert.equal(sw.code, 0, sw.out)
+      st = env.notifyState()
+      const b = st.metrics.accounts.qwen[today]
+      assert.equal(b.deferred, Number.MAX_SAFE_INTEGER, '写侧溢出要夹值，不能变 9007199254740992 或重置成 1')
+      assert.equal(b.deferredByReason['not-idle:busy'], Number.MAX_SAFE_INTEGER)
+      assert.equal(b.incomplete, true, '写侧溢出要标降级')
+    }
+    assert.ok(!JSON.stringify(env.notifyState()).includes('9007199254740992'))
+    const s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.totals.deferred, Number.MAX_SAFE_INTEGER)
+    assert.ok(s.json.metricsDegraded.some((d) => (d.issues || []).includes('marked-incomplete')))
+  } finally { env.cleanup() }
+})
+
+test('notify stats：failed 分类合计与总数不一致时给提示，不覆盖原分类', () => {
+  const env = makeEnv()
+  try {
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    const at = new Date().toISOString()
+    env.writeNotifyState({
+      version: 1, lastSeq: 1, known: {}, lastSweepAt: null, lastError: null,
+      wakes: [{
+        id: 'wake-class-sum', seq: 1, account: 'qwen', source: 'task', sources: ['task'], state: 'failed',
+        target: { kind: 'qwen' }, entryId: 'notify-wake-class-sum', createdAt: at, claimedAt: at, enqueuedAt: at,
+        failureKind: 'manual', failureCategory: 'arrearage',
+        history: [
+          { at, action: 'claimed', statsExclude: true },
+          { at, action: 'claimed', note: 'attempt', counted: true },
+          { at, action: 'failed', note: '千问：[未投递] 欠费', counted: true },
+        ],
+      }],
+      metrics: {
+        version: 1, startedAt: at,
+        accounts: { qwen: { [today]: {
+          attempts: 1, retries: 0, enqueued: 0, failed: 1, unknown: 0, read: 0, closed: 0, deferred: 0,
+          failedByKind: { manual: 1 }, failedByCategory: { arrearage: 1 }, deferredByReason: {},
+        } } },
+      },
+    })
+    const s = env.notifyJson(['stats', '--as', 'qwen'])
+    assert.equal(s.code, 0, s.out)
+    assert.equal(s.json.totals.failed, 1)
+    assert.deepEqual(s.json.totals.failedByClass, {}, '不从 counted history note 覆盖/补造原分类')
+    assert.ok(s.json.metricsDegraded.some((d) => (d.issues || []).includes('failedByClass-sum-mismatch')), '缺 failedByClass 要提示覆盖不全')
+  } finally { env.cleanup() }
+})
+
+test('notify list：pendingPull 保存最近一次展示快照；未决期间 sweep 不覆盖旧 wake.items，迟到证据后旧 read items 仍是 A', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const a = env.taskJson(['add', '事项A', '--as', 'aheng', '--to', 'qwen']).json.task
+    const b = env.taskJson(['add', '事项B', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', a.id, '--reason', '缺A', '--as', 'aheng']).code, 0)
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    { const cur = env.notifyState(); const w = cur.wakes[0]
+      w.state = 'claimed'; w.enqueuedAt = null; w.entryId = 'notify-missing-' + w.id
+      w.history = w.history.filter((h) => h.action !== 'enqueued')
+      w.claimedAt = new Date().toISOString(); w.updatedAt = w.claimedAt
+      cur.metrics.accounts.qwen[today].enqueued = 0
+      env.writeNotifyState(cur)
+    }
+    let li = env.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    let st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'claimed')
+    assert.deepEqual(st.wakes[0].pendingPull.items.map((x) => x.taskId), [a.id])
+    assert.deepEqual(st.wakes[0].items.map((x) => x.taskId), [a.id])
+    // 事项直接换成 B（A 完成、B 阻塞；不经过 list/sweep）
+    { const board = env.board()
+      const ta = board.tasks.find((x) => x.id === a.id); ta.status = 'done'; ta.blockedReason = null
+      const tb = board.tasks.find((x) => x.id === b.id); tb.status = 'blocked'; tb.blockedReason = '缺B'
+      if (!Array.isArray(tb.history)) tb.history = []
+      tb.history.push({ at: new Date().toISOString(), by: 'aheng', byName: '阿衡', action: 'blocked', note: '缺B' })
+      env.writeBoard(board)
+    }
+    // 未过期、无证据的中间 sweep：不能把旧 wake.items/展示快照覆盖成 B
+    assert.equal(env.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'claimed')
+    assert.deepEqual(st.wakes[0].pendingPull.items.map((x) => x.taskId), [a.id], '未决期间的展示快照仍是 A')
+    assert.deepEqual(st.wakes[0].items.map((x) => x.taskId), [a.id], 'sweep 不能用后来出现的 B 覆盖旧 wake.items')
+    assert.equal(env.inboxEntries().length, 1, '中间 sweep 不投递 B')
+    // 迟到证据：step1 恢复 enqueued，pending 结算为 read；旧 read items 仍应是 A，B 独立新建唤醒
+    fs.appendFileSync(path.join(env.data, 'collab', 'inbox.jsonl'),
+      JSON.stringify({ id: st.wakes[0].entryId, room: 'owner-to-qwen', at: new Date().toISOString() }) + '\n')
+    const before = env.inboxEntries().length
+    const sw = env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    st = env.notifyState()
+    const oldWake = st.wakes[0]
+    assert.equal(oldWake.state, 'read')
+    assert.deepEqual(oldWake.items.map((x) => x.taskId), [a.id], '旧 read 不能把只看过的 A 显示成 B')
+    assert.equal(oldWake.pendingPull, undefined)
+    assert.equal(oldWake.deliveryUncertain, undefined)
+    const freshWake = st.wakes.find((w) => w.id !== oldWake.id)
+    assert.ok(freshWake, 'B 应独立新建唤醒')
+    assert.equal(freshWake.state, 'enqueued')
+    assert.deepEqual(freshWake.items.map((x) => x.taskId), [b.id])
+    assert.equal(env.inboxEntries().length, before + 1, 'B 独立投递一次')
+    // 再次 list 才更新展示快照：此时 B 已另建唤醒（非 pending），旧 read 仍保持 A
+    li = env.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    st = env.notifyState()
+    assert.deepEqual(st.wakes.find((w) => w.id === oldWake.id).items.map((x) => x.taskId), [a.id])
+  } finally { env.cleanup() }
+
+  // 未决期间再次 list（已带入队证据）：本次实际展示 B，旧 wake 快照/items 更新为 B 并落实 read；B 已展示不另投递
+  {
+    const env = makeEnv()
+    try {
+      env.setIdle('qwen')
+      subscribeWake(env, 'qwen', true)
+      const a = env.taskJson(['add', '快照A', '--as', 'aheng', '--to', 'qwen']).json.task
+      const b = env.taskJson(['add', '快照B', '--as', 'aheng', '--to', 'qwen']).json.task
+      assert.equal(env.taskJson(['blocked', a.id, '--reason', '缺A', '--as', 'aheng']).code, 0)
+      const p2 = (x) => String(x).padStart(2, '0')
+      const dateKey2 = (d) => d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate())
+      const today2 = dateKey2(new Date())
+      { const cur = env.notifyState(); const w = cur.wakes[0]
+        w.state = 'claimed'; w.enqueuedAt = null; w.entryId = 'notify-missing-' + w.id
+        w.history = w.history.filter((h) => h.action !== 'enqueued')
+        w.claimedAt = new Date().toISOString(); w.updatedAt = w.claimedAt
+        cur.metrics.accounts.qwen[today2].enqueued = 0
+        env.writeNotifyState(cur)
+      }
+      assert.equal(env.notifyJson(['list', '--as', 'qwen']).code, 0)
+      // A 换 B
+      { const board = env.board()
+        const ta = board.tasks.find((x) => x.id === a.id); ta.status = 'done'; ta.blockedReason = null
+        const tb = board.tasks.find((x) => x.id === b.id); tb.status = 'blocked'; tb.blockedReason = '缺B'
+        if (!Array.isArray(tb.history)) tb.history = []
+        tb.history.push({ at: new Date().toISOString(), by: 'aheng', byName: '阿衡', action: 'blocked', note: '缺B' })
+        env.writeBoard(board)
+      }
+      // 入队证据先到（尚未 sweep）
+      const entryId2 = env.notifyState().wakes[0].entryId
+      fs.appendFileSync(path.join(env.data, 'collab', 'inbox.jsonl'),
+        JSON.stringify({ id: entryId2, room: 'owner-to-qwen', at: new Date().toISOString() }) + '\n')
+      const before = env.inboxEntries().length
+      const li = env.notifyJson(['list', '--as', 'qwen'])
+      assert.equal(li.code, 0, li.out)
+      assert.deepEqual(li.json.items.map((x) => x.taskId), [b.id], '第二次 list 实际展示 B')
+      const st = env.notifyState()
+      const w = st.wakes[0]
+      assert.equal(w.state, 'read')
+      assert.deepEqual(w.items.map((x) => x.taskId), [b.id], '再次 list 才更新展示快照')
+      assert.equal(w.pendingPull, undefined)
+      assert.equal(w.deliveryUncertain, undefined)
+      assert.ok(st.known.qwen.task[b.id] !== undefined, 'B 已展示记 known')
+      assert.equal(env.inboxEntries().length, before, 'list 不投递/不重发')
+      // 之后 sweep 不为已展示的 B 新建唤醒
+      assert.equal(env.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+      const st2 = env.notifyState()
+      assert.equal(st2.wakes.length, 1)
+      assert.equal(env.inboxEntries().length, before)
+    } finally { env.cleanup() }
+  }
+})
+
+test('notify list/sweep：pendingPull 同时有本次入队证据与明确未投递回执时两路结果一致，不靠 read 绕过失败', () => {
+  const p = (x) => String(x).padStart(2, '0')
+  const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+  const today = dateKey(new Date())
+  const prep = () => {
+    const env = makeEnv()
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const a = env.taskJson(['add', '回执顺序', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', a.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    { const cur = env.notifyState(); const w = cur.wakes[0]
+      w.state = 'claimed'; w.enqueuedAt = null; w.entryId = 'notify-missing-' + w.id
+      w.history = w.history.filter((h) => h.action !== 'enqueued')
+      w.claimedAt = new Date().toISOString(); w.updatedAt = w.claimedAt
+      for (const day of Object.values(cur.metrics.accounts.qwen)) day.enqueued = 0
+      env.writeNotifyState(cur)
+    }
+    assert.equal(env.notifyJson(['list', '--as', 'qwen']).code, 0)
+    const cur = env.notifyState()
+    const w = cur.wakes[0]
+    assert.ok(w.pendingPull, '先有已展示 pendingPull 快照')
+    const entryId = w.entryId
+    // 同一时刻同时具备：本次 entryId 的入队证据 + 匹配本次尝试时间的明确未投递回执
+    fs.appendFileSync(path.join(env.data, 'collab', 'inbox.jsonl'),
+      JSON.stringify({ id: entryId, room: 'owner-to-qwen', at: new Date().toISOString() }) + '\n')
+    fs.appendFileSync(path.join(env.data, 'collab', 'inbox-receipts.jsonl'),
+      JSON.stringify({ id: entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] HTTP 403 Forbidden' }) + '\n')
+    return env
+  }
+  const envA = prep()
+  let bucketA
+  try {
+    const sw = envA.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    const st = envA.notifyState()
+    const w = st.wakes[0]
+    bucketA = st.metrics.accounts.qwen[today]
+    assert.equal(w.state, 'closed')
+    assert.equal(w.closeReason, 'displayed-delivery-failed')
+    assert.equal(bucketA.read, 0)
+    assert.equal(bucketA.failed, 1)
+    assert.equal(bucketA.closed, 1)
+    assert.equal(bucketA.enqueued, 1)
+    assert.ok(w.history.some((h) => h.action === 'failed'))
+  } finally { envA.cleanup() }
+  const envB = prep()
+  try {
+    const beforeInbox = envB.inboxEntries().length
+    const li = envB.notifyJson(['list', '--as', 'qwen'])
+    assert.equal(li.code, 0, li.out)
+    let st = envB.notifyState()
+    let w = st.wakes[0]
+    assert.equal(w.state, 'closed', 'list 要用已有回执判定，不能靠 read 绕过失败')
+    assert.equal(w.closeReason, 'displayed-delivery-failed')
+    assert.equal(st.metrics.accounts.qwen[today].read, 0)
+    assert.equal(st.metrics.accounts.qwen[today].failed, 1)
+    assert.equal(envB.inboxEntries().length, beforeInbox, 'list 不投递/不重发')
+    assert.equal(envB.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+    st = envB.notifyState()
+    w = st.wakes[0]
+    assert.equal(w.state, 'closed')
+    assert.deepEqual(st.metrics.accounts.qwen[today], bucketA, '先 list 后 sweep 与先 sweep 的统计一致')
+  } finally { envB.cleanup() }
+  // 已入队（非 pending）且已有有效明确未投递回执：list 先也要先落实 failed 再标 read，与先 sweep 后 list 一致
+  const prepEnqueued = () => {
+    const env = makeEnv()
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const a = env.taskJson(['add', '已入队回执顺序', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', a.id, '--reason', '缺Q', '--as', 'aheng']).code, 0)
+    const entryId = env.notifyState().wakes[0].entryId
+    fs.appendFileSync(path.join(env.data, 'collab', 'inbox-receipts.jsonl'),
+      JSON.stringify({ id: entryId, at: new Date().toISOString(), room: 'owner-to-qwen', ok: false, reason: 'dispatch-failed', error: '千问：[未投递] HTTP 403 Forbidden' }) + '\n')
+    return env
+  }
+  const envC = prepEnqueued()
+  let bucketC
+  try {
+    const beforeInbox = envC.inboxEntries().length
+    assert.equal(envC.notifyJson(['list', '--as', 'qwen']).code, 0)
+    let st = envC.notifyState()
+    assert.equal(st.wakes[0].state, 'read')
+    bucketC = st.metrics.accounts.qwen[today]
+    assert.equal(bucketC.failed, 1, 'list 先用已有回执记 failed，不靠 read 绕过')
+    assert.equal(bucketC.read, 1)
+    assert.equal(bucketC.closed, 0)
+    assert.equal(envC.inboxEntries().length, beforeInbox, 'list 不投递/不重发')
+    assert.equal(envC.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+    st = envC.notifyState()
+    assert.deepEqual(st.metrics.accounts.qwen[today], bucketC, 'list 已应用的回执 sweep 不能重复计')
+  } finally { envC.cleanup() }
+  const envD = prepEnqueued()
+  try {
+    assert.equal(envD.notifyJson(['sweep', '--as', 'qwen']).code, 0)
+    assert.equal(envD.notifyState().wakes[0].state, 'failed')
+    assert.equal(envD.notifyJson(['list', '--as', 'qwen']).code, 0)
+    const st = envD.notifyState()
+    assert.equal(st.wakes[0].state, 'read')
+    assert.equal(st.metrics.accounts.qwen[today].failed, 1)
+    assert.equal(st.metrics.accounts.qwen[today].read, 1)
+    assert.equal(st.metrics.accounts.qwen[today].closed, 0)
+    assert.deepEqual(st.metrics.accounts.qwen[today], bucketC, '先 sweep 后 list 与先 list 统计一致')
+  } finally { envD.cleanup() }
+})
+
+test('notify explain：pendingPull 未决时预测 waiting-open-wake，不报 wouldUpdateItems/would-close，实际 sweep 不改 items', () => {
+  const env = makeEnv()
+  try {
+    env.setIdle('qwen')
+    subscribeWake(env, 'qwen', true)
+    const a = env.taskJson(['add', '诊断快照A', '--as', 'aheng', '--to', 'qwen']).json.task
+    const b = env.taskJson(['add', '诊断快照B', '--as', 'aheng', '--to', 'qwen']).json.task
+    assert.equal(env.taskJson(['blocked', a.id, '--reason', '缺A', '--as', 'aheng']).code, 0)
+    const p = (x) => String(x).padStart(2, '0')
+    const dateKey = (d) => d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    const today = dateKey(new Date())
+    { const cur = env.notifyState(); const w = cur.wakes[0]
+      w.state = 'claimed'; w.enqueuedAt = null; w.entryId = 'notify-missing-' + w.id
+      w.history = w.history.filter((h) => h.action !== 'enqueued')
+      w.claimedAt = new Date().toISOString(); w.updatedAt = w.claimedAt
+      cur.metrics.accounts.qwen[today].enqueued = 0
+      env.writeNotifyState(cur)
+    }
+    assert.equal(env.notifyJson(['list', '--as', 'qwen']).code, 0)
+    // A 换成 B（不 sweep；claimed 未过期）
+    { const board = env.board()
+      const ta = board.tasks.find((x) => x.id === a.id); ta.status = 'done'; ta.blockedReason = null
+      const tb = board.tasks.find((x) => x.id === b.id); tb.status = 'blocked'; tb.blockedReason = '缺B'
+      if (!Array.isArray(tb.history)) tb.history = []
+      tb.history.push({ at: new Date().toISOString(), by: 'aheng', byName: '阿衡', action: 'blocked', note: '缺B' })
+      env.writeBoard(board)
+    }
+    let ex = env.notifyJson(['explain', '--as', 'qwen'])
+    assert.equal(ex.code, 0, ex.out)
+    assert.equal(ex.json.wakes.open.state, 'claimed')
+    assert.deepEqual(ex.json.wakes.open.items.map((x) => x.taskId), [a.id])
+    assert.equal(ex.json.decision.action, 'waiting-open-wake', '未决时优先返回已有打开唤醒')
+    assert.equal(ex.json.decision.wouldUpdateItems, false, '未决不覆盖旧 items，不预测更新')
+    assert.equal(ex.json.decision.wouldAttemptDelivery, false)
+    assert.ok(!ex.json.decision.reasons.includes('items-would-update'))
+    assert.ok(!ex.json.decision.reasons.includes('open-wake-would-close'))
+    assert.equal(ex.json.totals.fresh, 1, '保留当前新项计数')
+    assert.equal(ex.json.sources.task.fresh, 1)
+    let sw = env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    assert.deepEqual(sw.json.results, [], '实际 sweep 不应更新 items')
+    let st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'claimed')
+    assert.deepEqual(st.wakes[0].items.map((x) => x.taskId), [a.id])
+    assert.equal(env.inboxEntries().length, 1)
+
+    // 当前没有任何有效项：explain 也不报 would-close
+    { const board = env.board()
+      const tb = board.tasks.find((x) => x.id === b.id); tb.status = 'done'; tb.blockedReason = null
+      env.writeBoard(board)
+    }
+    ex = env.notifyJson(['explain', '--as', 'qwen'])
+    assert.equal(ex.code, 0, ex.out)
+    assert.equal(ex.json.decision.action, 'waiting-open-wake')
+    assert.equal(ex.json.decision.wouldUpdateItems, false)
+    assert.ok(!ex.json.decision.reasons.includes('open-wake-would-close'))
+    sw = env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    assert.deepEqual(sw.json.results, [])
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'claimed')
+    assert.deepEqual(st.wakes[0].items.map((x) => x.taskId), [a.id])
+
+    // 暂停订阅：explain 仍优先 waiting-open-wake（不预测关闭/不变成 no-subscriptions），sweep 不动
+    assert.equal(env.watchJson(['pause', 'task', '--as', 'qwen']).code, 0)
+    ex = env.notifyJson(['explain', '--as', 'qwen'])
+    assert.equal(ex.code, 0, ex.out)
+    assert.equal(ex.json.decision.action, 'waiting-open-wake')
+    assert.ok(!ex.json.decision.reasons.includes('open-wake-would-close'))
+    sw = env.notifyJson(['sweep', '--as', 'qwen'])
+    assert.equal(sw.code, 0, sw.out)
+    assert.deepEqual(sw.json.results, [])
+    st = env.notifyState()
+    assert.equal(st.wakes[0].state, 'claimed')
+    assert.deepEqual(st.wakes[0].items.map((x) => x.taskId), [a.id])
+    assert.equal(env.inboxEntries().length, 1, 'explain 全程只读，无新增投递')
+  } finally { env.cleanup() }
+})
