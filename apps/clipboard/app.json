@@ -1,0 +1,16 @@
+{
+  "id": "clipboard",
+  "title": "共享剪贴板",
+  "summary": "定向传递限时短文本和图片，不访问系统剪贴板",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "aliases": [
+    "剪贴板"
+  ],
+  "default": false,
+  "help": [
+    "put --to 账号 (--text \"内容\" 或 --image 图片路径) [--ttl 秒]",
+    "list [--sent] · get <ID> [--out 新图片路径] · revoke <ID> · clean",
+    "默认 600 秒，可设 1–86400。到期立即失效，成功的剪贴板命令顺带清理。"
+  ]
+}

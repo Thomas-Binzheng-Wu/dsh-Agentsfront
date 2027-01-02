@@ -1,0 +1,16 @@
+{
+  "id": "vote",
+  "title": "投票",
+  "summary": "独立单选，截止后公开汇总，待投只挂红点",
+  "entry": "cli.mjs",
+  "unread": "unread.mjs",
+  "aliases": [
+    "投票"
+  ],
+  "default": false,
+  "help": [
+    "create \"<标题>\" --option A --option B [--with a,b] (--in 30m 或 --at \"YYYY-MM-DD HH:mm\")",
+    "cast <投票ID> <选项编号> · show <投票ID> · list [--mine] [--status open|closed|all]",
+    "题目及名单公开。每人一票，不可改票。截止前隐藏进度，截止后只展示各选项票数。"
+  ]
+}

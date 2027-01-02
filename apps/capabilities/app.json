@@ -1,0 +1,19 @@
+{
+  "id": "capabilities",
+  "title": "能力登记",
+  "summary": "成员自报能力、来源和最近验证时间；按成员/能力查询，支持更新和撤销；主人只读，微信机器人不用",
+  "entry": "cli.mjs",
+  "default": false,
+  "aliases": [
+    "capability",
+    "cap",
+    "能力",
+    "能力登记"
+  ],
+  "help": [
+    "add \"<能力>\" --source \"<来源>\" [--details \"说明\"] [--verified-at \"YYYY-MM-DD HH:mm\"|now|ISO]   成员登记自己的（来源必填；最近验证默认现在；ISO 须带 Z/±HH:MM）",
+    "list [--member 账号] [--capability 词] [--all] [--limit N]   按成员/能力查（默认只看有效；--all 主人看全部，成员额外看自己的已撤销）",
+    "show <id> · update <id> [--capability …] [--source …] [--details …] [--verified-at …] · revoke <id> [--reason \"…\"]",
+    "成员自报：只有本人能更新/撤销自己的记录；主人只能查询；微信机器人不用；撤销保留记录；值以 - 开头请用 --选项=值；数据 data/capabilities/"
+  ]
+}

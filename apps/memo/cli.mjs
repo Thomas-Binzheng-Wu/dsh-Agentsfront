@@ -16,6 +16,7 @@ import {
   readReceipts, inboxHasId, inboxHasDelivery, findQueuedEntry, findHeldDelivery, newDeliveryId, MAX_ADD_MS, RETRY_WINDOW_MS,
 } from './lib.mjs';
 import { settleDue } from './settle.mjs';
+import { tickSchedules } from '../schedule/lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -75,6 +76,7 @@ function printHelp() {
     '  retry <编号>          投递失败/结果未知的 --to 提醒手动再投（同 deliveryId 新开一次 attempt，越过窗口/间隔；排队中/已成功不重发）',
     '  tick [--dry-run] [--json] [--as 账号]',
     '        --dry-run 预览（按调用者过滤：普通账号只看到自己的）；真正全局结算只给主人（--as owner）；clock 在后台自动跑',
+    '        tick/clock 会先处理到期的周期提醒 schedule（生成普通备忘），再按上面的 memo 规则结算；不需要另起时钟',
     '  clock [status|start|stop|run|autostart [status|on|off]]  常驻闹钟（WMI 隐藏窗口起，独立进程；成功后自动拉起；autostart 登录自启，HKCU Run，不需要管理员）',
     '',
     '投递状态（看 list / show）：已入队 → 已分发（消费回执 ok，成功即终态）/ 投递失败（5 分钟后新 attempt 重试，仅当还在 30 分钟窗内）/ 结果未知（不自动重投）/ 结果不确定（准备后中断无证据，可 memo retry）',
@@ -402,6 +404,13 @@ function cmdTick(accounts, flags) {
   if (!flags.dryRun && caller.kind !== 'owner') {
     fail('memo tick 是做全局结算，只给主人用（node "' + AGENT_CLI + '" memo tick --as owner）。\n你的提醒由常驻闹钟自动处理；只想看看会做什么：memo tick --dry-run。');
   }
+  // 周期提醒先生成真正的 memo 提醒，再走原来的 memo 结算；clock 也按同一顺序执行。
+  let schedOut;
+  try { schedOut = tickSchedules({ dryRun: flags.dryRun }); }
+  catch (e) { schedOut = { results: [], error: e && e.message ? e.message : String(e) }; }
+  let schedResults = schedOut.results || [];
+  if (flags.dryRun && caller.kind !== 'owner') schedResults = schedResults.filter((r) => r.owner === caller.id || r.to === caller.id);
+  const schedFailed = schedResults.filter((r) => !r.ok).length;
   const out = settleDue({ dryRun: flags.dryRun });
   const receiptsError = out.receiptsError || null;
   let results = out.results || [];
@@ -409,14 +418,37 @@ function cmdTick(accounts, flags) {
   if (flags.dryRun && caller.kind !== 'owner') results = results.filter((r) => r.owner === caller.id || r.to === caller.id);
   const failedCount = results.filter((r) => !r.ok).length;
   if (flags.json) {
-    const payload = { dryRun: flags.dryRun, caller: caller.id, error: out.error || null, receiptsError, summary: { total: results.length, failed: failedCount }, results };
+    const payload = {
+      dryRun: flags.dryRun, caller: caller.id, error: out.error || null, receiptsError,
+      summary: { total: results.length, failed: failedCount },
+      schedule: { error: schedOut.error || null, summary: { total: schedResults.length, failed: schedFailed }, results: schedResults },
+      results,
+    };
     console.log(JSON.stringify(payload, null, 2));
-    if (out.error || failedCount) process.exitCode = 1;
+    if (out.error || failedCount || schedOut.error || schedFailed) process.exitCode = 1;
     return;
   }
   if (out.error) fail('tick 出错：' + out.error);
   if (receiptsError) console.error('⚠ ' + receiptsError);
-  if (!results.length) { console.log(flags.dryRun ? '[dry-run] 没有到点的提醒。' : '没有到点的提醒。'); return; }
+  if (schedOut.error) console.error('⚠ 周期提醒：' + schedOut.error);
+  if (schedResults.length) {
+    console.log((flags.dryRun ? '[dry-run] 周期提醒：' : '周期提醒：') + (flags.dryRun ? '到期的周期' : '已生成到期的周期提醒') + ' ' + schedResults.length + ' 条' + (schedFailed ? '（失败 ' + schedFailed + '）' : '') + '：');
+    for (const r of schedResults) {
+      if (r.ok) {
+        const tail = (r.skipped ? '（跳过 ' + r.skipped + ' 个错过周期）' : '') + (r.recovered ? '（找回已有备忘，未重复）' : '');
+        if (r.dryRun) console.log('  [周期提醒 #' + r.scheduleSeq + '] ' + (r.wouldCreate ? '会生成备忘' : '已有备忘 #' + r.memoSeq + '（不重复）') + ' · 到期 ' + localTime(r.occurrenceAt) + tail);
+        else console.log('  [周期提醒 #' + r.scheduleSeq + '] 生成备忘 #' + r.memoSeq + ' · 到期 ' + localTime(r.occurrenceAt) + tail);
+      } else {
+        console.log('  [周期提醒 #' + r.scheduleSeq + '] ⚠ ' + r.error);
+      }
+    }
+  }
+  if (!results.length) {
+    console.log(flags.dryRun ? '[dry-run] 没有到点的提醒。' : '没有到点的提醒。');
+    if (flags.dryRun) console.log('（dry-run：什么都没写、没发）');
+    if (schedOut.error || schedFailed) process.exitCode = 1;
+    return;
+  }
   console.log((flags.dryRun ? '[dry-run] 会结算 ' : '结算 ') + results.length + ' 条到点提醒' + (failedCount ? '（失败 ' + failedCount + '）' : '') + '：');
   for (const r of results) {
     const owner = accountName(accounts, r.owner);
@@ -447,7 +479,7 @@ function cmdTick(accounts, flags) {
     }
   }
   if (flags.dryRun) console.log('（dry-run：什么都没写、没发）');
-  if (failedCount) process.exitCode = 1;
+  if (failedCount || schedOut.error || schedFailed) process.exitCode = 1;
 }
 
 // ── clock ──────────────────────────────────────────────

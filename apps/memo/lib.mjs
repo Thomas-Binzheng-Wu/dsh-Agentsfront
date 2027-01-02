@@ -48,6 +48,11 @@ export function validateDoc(doc) {
     if (n.firedAt !== null && n.firedAt !== undefined && !isIsoDate(n.firedAt)) bad('#' + n.seq + ' 的 firedAt 不合法');
     if (n.nextAttemptAt !== null && n.nextAttemptAt !== undefined && !isIsoDate(n.nextAttemptAt)) bad('#' + n.seq + ' 的 nextAttemptAt 不合法');
     if (n.deliveryId !== null && n.deliveryId !== undefined && typeof n.deliveryId !== 'string') bad('#' + n.seq + ' 的 deliveryId 不合法');
+    const hasScheduleSeq = n.scheduleSeq !== undefined;
+    const hasScheduleOccurrence = n.scheduleOccurrenceAt !== undefined;
+    if (hasScheduleSeq !== hasScheduleOccurrence) bad('#' + n.seq + ' 的周期提醒来源字段不完整');
+    if (hasScheduleSeq && (!Number.isInteger(n.scheduleSeq) || n.scheduleSeq < 1)) bad('#' + n.seq + ' 的 scheduleSeq 不合法');
+    if (hasScheduleOccurrence && !isIsoDate(n.scheduleOccurrenceAt)) bad('#' + n.seq + ' 的 scheduleOccurrenceAt 不合法');
   }
   return true;
 }

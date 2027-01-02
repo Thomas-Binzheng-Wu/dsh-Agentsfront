@@ -1,0 +1,19 @@
+{
+  "id": "schedule",
+  "title": "定时任务",
+  "summary": "基于备忘录的周期提醒：暂停/恢复、执行记录、到期去重；由现有 memo clock 驱动，只提醒不执行命令",
+  "entry": "cli.mjs",
+  "default": false,
+  "aliases": [
+    "schedules",
+    "定时",
+    "定时任务",
+    "周期提醒"
+  ],
+  "help": [
+    "add \"<正文>\" --every 1h [--at \"YYYY-MM-DD HH:mm\" | --in 30m] [--to 账号]   记一条周期提醒（--every 最少 1m、最多 10 年；不给首次时间就从下一个周期开始；不给 --to 只亮备忘红点）",
+    "list [--json] · show <编号> · pause <编号> · resume <编号> · rm <编号> · runs <编号> [--limit N]   看 / 暂停 / 恢复 / 删除 / 执行记录",
+    "到点由现有 memo clock 生成一条真正的备忘录提醒（可点亮红点或按 memo 规则叫醒）；也可用 memo tick --as owner 手动跑一轮。暂停不补发，恢复跳到下一个未来周期；错过多个只补最近一次并记 skipped；同一到期只生成一次",
+    "只做提醒，不执行正文里的任何命令；只有创建者/主人能暂停/恢复/删除；提醒接收人可查看；微信机器人不用；数据在 data/schedule/"
+  ]
+}

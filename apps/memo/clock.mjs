@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// apps/memo/clock.mjs —— 备忘录的常驻闹钟：每 15 秒结算一次到期提醒；单实例（clock.lock 实例锁）；每次 tick 写心跳。
+// apps/memo/clock.mjs —— 备忘录的常驻闹钟：每 15 秒先生成到期的周期提醒 schedule，再结算到期提醒；单实例（clock.lock 实例锁）；每次 tick 写心跳。
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,6 +7,7 @@ import {
   nowIso, readClockPid, acquireLock, releaseLock, readLockOwner, readLockCleanup, pidAlive,
 } from './lib.mjs';
 import { settleDue } from './settle.mjs';
+import { tickSchedules } from '../schedule/lib.mjs';
 import { flushQuietQueueIfDue } from '../wechat/quiet.mjs';
 import { sweepNotify } from '../notify/lib.mjs';
 
@@ -86,6 +87,15 @@ let flushingQuiet = false;
 let nextQuietFlushAt = 0;
 function tick() {
   ticks += 1;
+  // 先让周期提醒 schedule 生成到期的普通备忘录，再由原来的 settleDue 统一结算（保持旧备忘路径不变）。
+  let schedOut;
+  try { schedOut = tickSchedules(); } catch (e) { schedOut = { results: [], error: e && e.message ? e.message : String(e) }; }
+  const schedResults = schedOut.results || [];
+  if (schedOut.error) log('schedule tick error: ' + schedOut.error);
+  for (const r of schedResults) {
+    if (r.ok) log('schedule #' + r.scheduleSeq + ' -> memo #' + r.memoSeq + (r.skipped ? ' skipped=' + r.skipped : '') + (r.recovered ? ' recovered' : ''));
+    else log('schedule failed #' + r.scheduleSeq + ': ' + r.error);
+  }
   let out;
   try { out = settleDue(); } catch (e) { out = { results: [], error: e && e.message ? e.message : String(e) }; }
   const results = out.results || [];
@@ -111,7 +121,7 @@ function tick() {
       if (r && r.flushed && r.failures && r.failures.length) nextQuietFlushAt = Date.now() + 60000;
     }).catch((e) => { nextQuietFlushAt = Date.now() + 60000; log('quiet flush error: ' + (e && e.message ? e.message : String(e))); }).finally(() => { flushingQuiet = false; });
   }
-  writeState({ pid: process.pid, running: true, startedAt, ticks, lastTickAt: nowIso(), lastTickResults: results.length, lastTickError: out.error || null });
+  writeState({ pid: process.pid, running: true, startedAt, ticks, lastTickAt: nowIso(), lastTickResults: results.length, lastTickError: out.error || null, lastScheduleResults: schedResults.length, lastScheduleError: schedOut.error || null });
 }
 
 tick();

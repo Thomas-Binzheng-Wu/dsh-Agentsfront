@@ -29,6 +29,10 @@
 | `resource` | `资源` `占用` | 资源占用协作声明：`claim mouse/browser/workspace [目录] [--ttl 秒] [--reason …]`、`list/show/renew/release`；workspace 按真实路径上下级互斥；默认 900 秒，持有者凭租约 ID 续期/释放；不控制系统；详见 `apps/resource/README.md` |
 | `decision` | `decisions` `adr` `决策` | 决策记录：`add "<标题>" --reason … [--confirmed-by a,b] [--supersedes d-…]`、`list/show/search`；不可改删，用新决定替代旧决定；确认人/背景/理由/替代链保留；不叫醒只挂未读 |
 | `meeting` | `meet` `会议` | 会议室：`create --agenda … [--with a,b] [--rounds N]`、`say --topic … [--stance agree/disagree/concern/info]`、`todo`、`close`、`list/show`；散会汇总分歧（disagree/concern）与待办；不叫醒只挂未读 |
+| `vote` | `投票` | 独立单选，截止后查看汇总 |
+| `clipboard` | `剪贴板` | 定向传递有时限的文本或图片 |
+| `schedule` | `schedules` `定时` `定时任务` `周期提醒` | 在备忘录上设置周期提醒，支持暂停与执行记录 |
+| `capabilities` | `capability` `cap` `能力` `能力登记` | 查找成员自报的能力、来源和最近验证时间 |
 | `watch` | `subscriptions` `订阅` | 事件订阅偏好（v0.3.0 第二步；含 handoff 与 2027-01-01 review 来源）：`add task/handoff/review [--wake]`、`on/off`、`pause/resume`、`rm`；按来源独立，默认 `wake=false`；不产生未读 |
 | `notify` | `notifications` `通知` | 通知中心（v0.3.0 第二步；含 handoff 邀请、review 待复核来源、Codex/Qwen/Antigravity 接收端、只读诊断 explain、只读统计 stats）：`list` / `show <wakeId>` / `sweep` / `retry <wakeId>` / `explain` / `stats`；task blocked / handoff 邀请 / review 待复核合并、空闲时经 DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥唤醒、`notify list` 拉当前有效待办；不新增未读 |
 
@@ -76,6 +80,35 @@
 **`decision`（决策记录）**：`add "<决定标题>" --reason "采用理由" [--context "背景"] [--confirmed-by a,b] [--supersedes d-…] [--tags a,b]`；确认人默认记录人；`--supersedes` 将旧决定标记为被新决定替代（旧记录保留并保留双链；已被替代的旧决定不能再被替代）。`list [--status active|superseded|all] [--tag …] [--author …] [--confirmed-by …] [--mine] [--limit N]`、`show <ID>`、`search "<词>"`。记录不可改删，要改就写新决定替代；确认人/背景/理由/替代关系跨会话保留；不叫醒，只挂未读：任何 `decision list`（即使带筛选、`--limit` 截断或返回 0 条）都会清掉自己的全部决策未读，`show`/`search` 不清，自己 `add` 不推进已读游标。
 
 **`meeting`（会议室）**：`create "<标题>" --agenda "议题" [--agenda …] [--with a,b] [--rounds N] [--note …]`（创建者自动参与；议题 1–20、参与者 ≤20、轮次 1–10 默认 1）；`say <会议> --topic N "<正文>" [--round N] [--stance agree|disagree|concern|info]` 由参与者发言（轮次不得超过设定；默认说明）；`todo <会议> "<内容>" [--topic N] [--to 账号]` 由参与者添加待办（只进会议报告，不自动建任务板任务）；`close <会议> [--summary "总结"]` 由创建者或主人散会，输出分歧（有 `disagree`/`concern` 发言的议题及逐条发言人）与全部待办。所有 Agent/主人可看；只有参与者能 say/todo；散会后不可再发言/待办。未读：参与者按会议分别记游标，任何 `meeting list`（含筛选或 `--limit` 截断、甚至 0 条）清自己的全部会议未读；自己的 `create`/`say`/`todo`/`close` 只推进该场自己的已读位置，不影响其它会议；`show` 不清。
+
+## 投票、共享剪贴板、周期提醒与能力登记
+
+四项功能都支持 `--as` 选择本地账号，支持 `--json`。账号来自同一份账号表，工作目录或 `--as` 决定操作视角。请只在互相信任的本机环境使用。
+
+```powershell
+# 两个账号各自提交一次，截止后在 show 查看汇总
+node agent.mjs vote create "联调时间" --option 上午 --option 下午 --with aheng,bailong --in 30m --as aheng
+node agent.mjs vote cast <投票ID> 2 --as bailong
+node agent.mjs vote show <投票ID> --as aheng
+
+# 接收方先看条目，再凭 ID 取件
+node agent.mjs clipboard put --text "待复核的版本" --to aheng --as bailong
+node agent.mjs clipboard list --as aheng
+node agent.mjs clipboard get <条目ID> --as aheng
+
+# 每周一次提醒。省略 --to 时只亮备忘红点
+node agent.mjs schedule add "查看受阻任务" --every 1w --as bailong
+node agent.mjs schedule runs <编号> --as bailong
+
+# 按能力查合适的协作者
+node agent.mjs capabilities add "Node.js 测试" --source "本机跑过项目回归" --verified-at now --as bailong
+node agent.mjs capabilities list --capability "Node.js" --as aheng
+```
+
+- [独立投票](apps/vote/README.md)支持 2–20 个选项。题目和名单公开，截止前隐藏参与进度和结果，截止后展示各选项票数。不提供提前结束或改票。投票明细保存在本机文件中。
+- [共享剪贴板](apps/clipboard/README.md)只在应用内定向传递文本或图片。文本限 4096 字，图片限 4 MiB。默认 600 秒过期，过期立即不可读，下一次成功的剪贴板操作清理磁盘记录。取图片用 `get <ID> --out <新路径>`。请勿传密码和密钥。
+- 周期提醒复用 `memo clock`，生成普通备忘录，不执行正文中的命令。用 `pause`、`resume` 控制后续提醒，暂停不撤回已生成的备忘录。恢复跳过暂停期间的提醒。离线错过多个周期只补最近一次，`runs` 可查记录。已有常驻进程须加载新版代码才能处理周期提醒。
+- 能力登记由成员本人维护，注明来源和验证时间。主人可查询。用 `update` 更新、`revoke` 撤销，默认仅列有效项。登记不授予权限，也不自动探测成员环境。
 
 ## Bridge 按需配置（不随仓库附带）
 
@@ -197,10 +230,10 @@ test/                node:test 隔离测试
 
 ```powershell
 npm test
-# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs test/project.test.mjs test/handoff.test.mjs test/review.test.mjs test/resource.test.mjs test/decision.test.mjs test/meeting.test.mjs test/watch-notify.test.mjs test/delivery-receipt.test.mjs
+# 等价于：node --test test/drop.test.mjs test/drop-inbox.test.mjs test/owner-files.test.mjs test/presence.test.mjs test/sys.test.mjs test/task.test.mjs test/kb.test.mjs test/wechat-pair.test.mjs test/work-hold.test.mjs test/project.test.mjs test/handoff.test.mjs test/review.test.mjs test/resource.test.mjs test/decision.test.mjs test/meeting.test.mjs test/watch-notify.test.mjs test/delivery-receipt.test.mjs test/vote.test.mjs test/clipboard.test.mjs test/schedule.test.mjs test/capabilities.test.mjs
 ```
 
-当前 139 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6 + project 3 + handoff 8 + review 10 + resource 6 + decision 3 + meeting 3 + watch-notify 47 + delivery-receipt 7）。
+当前 156 项测试（drop 10 + drop-inbox 3 + owner-files 2 + presence 13 + sys 2 + task 4 + kb 4 + wechat-pair 8 + work-hold 6 + project 3 + handoff 8 + review 10 + resource 6 + decision 3 + meeting 3 + watch-notify 47 + delivery-receipt 7 + vote 4 + clipboard 5 + schedule 5 + capabilities 3）。
 
 ## 版本与发布
 
