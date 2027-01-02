@@ -62,8 +62,8 @@ function inboxHasExactEntry(entryId) {
     return false
   } catch { return false }
 }
-const BRIDGE_KINDS = new Set(['codex', 'qwen', 'antigravity'])
-const BRIDGE_CONFIG = { codex: 'codex.json', qwen: 'qwen.json', antigravity: 'antigravity.json' }
+const BRIDGE_KINDS = new Set(['codex', 'qwen', 'antigravity', 'opencode'])
+const BRIDGE_CONFIG = { codex: 'codex.json', qwen: 'qwen.json', antigravity: 'antigravity.json', opencode: 'opencode-bridge.json' }
 function bridgeCooldownRemaining(account, kind, now) {
   let cfg = null
   try { cfg = JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, BRIDGE_CONFIG[kind] || (kind + '.json')), 'utf8')) } catch { cfg = null }
@@ -584,7 +584,7 @@ export function targetIdleFor(account, now = Date.now()) {
   let route
   try { route = resolveDeliveryTarget(account) } catch (e) { return { state: 'unsupported', error: safe(e && e.message || e) } }
   if (!route || route.error) return { state: 'unsupported', error: route && route.error ? route.error : '没有投递目标' }
-  if (route.kind !== 'dsh' && !BRIDGE_KINDS.has(route.kind)) return { state: 'unsupported', error: '目前只接 DSH 主会话 / Codex / Qwen / Antigravity（当前 ' + route.kind + '）' }
+  if (route.kind !== 'dsh' && !BRIDGE_KINDS.has(route.kind)) return { state: 'unsupported', error: '目前只接 DSH 主会话 / Codex / Qwen / Antigravity / OpenCode（当前 ' + route.kind + '）' }
   let workKey
   if (route.kind === 'dsh') {
     const sid = route.member && route.member.sessionId
@@ -628,7 +628,7 @@ function targetOf(account, route) {
   const room = 'owner-to-' + account.id
   if (route.kind === 'dsh') return { kind: 'dsh', sessionId: route.member.sessionId, room }
   if (route.kind === 'codex') return { kind: 'codex', target: String(route.member.target || 'primary'), threadId: route.member.threadId || null, room }
-  if (route.kind === 'qwen' || route.kind === 'antigravity') return { kind: route.kind, target: String(route.member.target || 'primary'), sessionId: route.member.sessionId || null, room }
+  if (route.kind === 'qwen' || route.kind === 'antigravity' || route.kind === 'opencode') return { kind: route.kind, target: String(route.member.target || 'primary'), sessionId: route.member.sessionId || null, room }
   return { kind: route.kind, room }
 }
 
@@ -637,7 +637,7 @@ export function deliverWake(account, wake, { now = Date.now() } = {}) {
   try {
     const route = resolveDeliveryTarget(account)
     if (!route || route.error) throw new Error(route && route.error ? route.error : '没有投递目标')
-    if (route.kind !== 'dsh' && !BRIDGE_KINDS.has(route.kind)) throw new Error('目前只接 DSH 主会话 / Codex / Qwen / Antigravity（当前 ' + route.kind + '）')
+    if (route.kind !== 'dsh' && !BRIDGE_KINDS.has(route.kind)) throw new Error('目前只接 DSH 主会话 / Codex / Qwen / Antigravity / OpenCode（当前 ' + route.kind + '）')
     // 群聊房间表必须存在且合法（不自动建空表覆盖）
     let rooms
     try { rooms = JSON.parse(fs.readFileSync(ROOMS_PATH, 'utf8')) } catch (e) { throw new Error('读不了群聊房间表：' + ROOMS_PATH + '（' + safe(e && e.message || e) + '）') }
@@ -1220,7 +1220,7 @@ const EXPLAIN_SOURCES = ['task', 'handoff', 'review']
 const EXPLAIN_RECENT_MAX = 5
 const EXPLAIN_FAILURE_KINDS = new Set(['rate_limit', 'transient', 'manual', 'unknown-delivery'])
 const EXPLAIN_FAILURE_CATEGORIES = new Set(['arrearage', 'auth', 'parameter', 'quota', 'unknown', 'rate_limit', 'transient', 'unknown-delivery'])
-const EXPLAIN_TARGET_KINDS = new Set(['dsh', 'codex', 'qwen', 'antigravity'])
+const EXPLAIN_TARGET_KINDS = new Set(['dsh', 'codex', 'qwen', 'antigravity', 'opencode'])
 const EXPLAIN_SOURCE_NAMES = new Set(['task', 'handoff', 'review', 'mixed'])
 
 function explainBriefItem(it) {

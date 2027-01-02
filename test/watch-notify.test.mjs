@@ -187,6 +187,22 @@ test('watch：默认 wake=false、显式开启、暂停/恢复、退订；不产
 test('notify：空闲 blocked 立即一次唤醒（inbox）→ list 读取即读 → 重复 blocked 不重醒 → 解除后再阻塞可再醒', () => {
   const env = makeEnv()
   try {
+    // 帮助分层：默认只给常规用法，边界细节在 notify help detail
+    const nh = env.notify(['help'])
+    assert.equal(nh.code, 0, nh.out)
+    assert.match(nh.out, /常规用法/)
+    assert.match(nh.out, /notify help detail/)
+    assert.doesNotMatch(nh.out, /claimed\+deliveryUncertain/)
+    const nd = env.notify(['help', 'detail'])
+    assert.equal(nd.code, 0, nd.out)
+    assert.match(nd.out, /边界与细节/)
+    assert.match(nd.out, /claimed\+deliveryUncertain/)
+    assert.match(nd.out, /stats 是只读统计/)
+    const lh = env.notify(['list', '--help'])
+    assert.equal(lh.code, 0, lh.out)
+    assert.match(lh.out, /常规用法/)
+    assert.doesNotMatch(lh.out, /claimed\+deliveryUncertain/)
+
     env.setIdle('aheng')
     subscribeWake(env, 'aheng', true)
     const t = env.taskJson(['add', '复核任务', '--to', 'qwen', '--as', 'aheng']).json.task
@@ -3013,4 +3029,63 @@ test('notify review 来源：默认不唤醒，watch on 后待复核入队；rev
     assert.equal(ex3.json.sources.review.valid, 0)
     assert.equal(ex3.json.sources.review.fresh, 0)
   } finally { env.cleanup() }
+})
+
+test('notify：空数据根无 accounts.json 时合法子命令 --help/-h 可用；普通命令仍报错且不写盘', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsfront-notify-empty-'))
+  const data = path.join(root, 'data')
+  fs.mkdirSync(data)
+  const env = { ...process.env, AGENTS_FRONT_DATA: data, NO_COLOR: '1' }
+  delete env.AGENTS_FRONT_COLLAB_DIR
+  const run = (args) => {
+    const r = spawnSync(process.execPath, [AGENT, ...args], { cwd: root, env, encoding: 'utf8', timeout: 60000 })
+    return { code: r.status, out: ((r.stdout || '') + (r.stderr || '')).trim(), stdout: r.stdout || '', stderr: r.stderr || '' }
+  }
+  const tree = (dir) => {
+    const out = []
+    const walk = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name)
+        out.push(path.relative(dir, p).replace(/\\/g, '/') + (e.isDirectory() ? '/' : ''))
+        if (e.isDirectory()) walk(p)
+      }
+    }
+    walk(dir)
+    return out.sort()
+  }
+  try {
+    const before = tree(root)
+    for (const cmd of ['list', 'ls', 'show', 'sweep', 'tick', 'retry', 'explain', 'stats']) {
+      for (const flag of ['--help', '-h']) {
+        const r = run(['notify', cmd, flag])
+        assert.equal(r.code, 0, cmd + ' ' + flag + '：' + r.out)
+        assert.match(r.stdout, /常规用法/)
+        assert.match(r.stdout, /notify help detail/)
+        assert.doesNotMatch(r.out, /读不了账号表|ENOENT/)
+      }
+    }
+    const withAs = run(['notify', 'list', '--as', 'nobody', '--help'])
+    assert.equal(withAs.code, 0, withAs.out)
+    assert.match(withAs.stdout, /常规用法/)
+    const detail = run(['notify', 'help', 'detail'])
+    assert.equal(detail.code, 0, detail.out)
+    assert.match(detail.stdout, /边界与细节/)
+    assert.match(detail.stdout, /OpenCode 通知仅单向送达/)
+    assert.match(detail.stdout, /收件人需自己运行 notify list/)
+    // 不带 help 时仍按正常业务校验：空库读账号表失败
+    for (const cmd of ['list', 'show', 'sweep', 'retry', 'explain', 'stats']) {
+      const r = run(['notify', cmd])
+      assert.notEqual(r.code, 0, cmd + ' 应因缺账号表失败')
+      assert.match(r.stderr, /账号表/)
+    }
+    const badSub = run(['notify', 'nope'])
+    assert.notEqual(badSub.code, 0)
+    assert.match(badSub.stderr, /不认识的 notify 子命令/)
+    const badArg = run(['notify', 'list', '--help', '--bogus'])
+    assert.notEqual(badArg.code, 0)
+    assert.match(badArg.stderr, /不认识的参数/)
+    assert.deepEqual(tree(root), before, '查看帮助不应在空数据根或根目录落盘')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

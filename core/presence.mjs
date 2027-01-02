@@ -238,7 +238,7 @@ function workKeysForAccount(account) {
   const sid = account && typeof account.sessionId === 'string' ? account.sessionId.trim() : '';
   if (sid) add('session:' + sid);
   const t = accountTransport(account);
-  if (t && (t.kind === 'codex' || t.kind === 'qwen' || t.kind === 'antigravity')) add('bridge:' + t.kind + ':' + String(t.target || 'primary'));
+  if (t && (t.kind === 'codex' || t.kind === 'qwen' || t.kind === 'antigravity' || t.kind === 'opencode')) add('bridge:' + t.kind + ':' + String(t.target || 'primary'));
   if (account && typeof account.workspace === 'string' && account.workspace.trim()) add('ws:' + normPath(account.workspace));
   return keys;
 }
@@ -554,7 +554,7 @@ function resolveMemberAccount(member, members) {
     }
     return null;
   }
-  if (kind === 'codex' || kind === 'qwen' || kind === 'antigravity') {
+  if (kind === 'codex' || kind === 'qwen' || kind === 'antigravity' || kind === 'opencode') {
     // 桥只认唯一 kind+target；显式目标不符不回落，也不按工作区猜测（防止同目录跨桥/跨 target 误授权）。
     const target = String(member.target || 'primary');
     const byTarget = members.filter((a) => {

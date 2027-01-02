@@ -1,6 +1,7 @@
 // core/transport.mjs —— 怎么“叫醒”一个账号：dsh 会话 / codex 线程；走 dsh-collab 的 inbox。
 // 微信 app 只是第一个用它的人；以后新 app 要叫人，也走这里。
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { normPath } from './accounts.mjs';
@@ -86,6 +87,10 @@ export function readCodexConfig() {
 export function readQwenConfig() {
   try { return JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, 'qwen.json'), 'utf8')); } catch { return null; }
 }
+function openCodeRouteId(t) {
+  return createHash('sha256').update(JSON.stringify([t.accountId, t.workspace, t.model, t.exe, t.agentsFrontCli, t.node, t.mode ?? 'shared', t.sessionId ?? null])).digest('hex')
+}
+
 export function readAntigravityConfig() {
   try { return JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, 'antigravity.json'), 'utf8')); } catch { return null; }
 }
@@ -132,6 +137,33 @@ export function resolveDeliveryTarget(account) {
       desc: 'Qwen Code 会话（qwen.json target ' + target + ' · ' + (qt.model || '默认模型') + '）',
     };
   }
+  if (t.kind === 'opencode') {
+    const target = t.target || 'primary';
+    let cfg;
+    try { cfg = JSON.parse(fs.readFileSync(path.join(COLLAB_DIR, 'opencode-bridge.json'), 'utf8')); }
+    catch { return { error: '无法读取 opencode-bridge.json' }; }
+    if (cfg?.enabled !== true) return { error: 'OpenCode 桥未启用' };
+    const ot = Object.hasOwn(cfg.targets || {}, target) && cfg.targets[target];
+    const mode = ot?.mode ?? 'shared';
+    const pinned = ot && Object.hasOwn(ot, 'sessionId');
+    if (!['shared','standalone'].includes(mode) || (pinned && (mode !== 'shared' || typeof ot.sessionId !== 'string'
+        || !/^ses_[a-zA-Z0-9_-]{1,128}$/.test(ot.sessionId)
+        || Object.values(cfg.targets).filter(v => v?.sessionId === ot.sessionId).length !== 1))) {
+      return { error: 'OpenCode 模式或会话绑定无效，请检查 ID 及重复绑定' };
+    }
+    const paths = [ot?.workspace, ot?.agentsFrontCli];
+    if (mode === 'standalone') paths.push(ot?.exe);
+    if (!ot || ot.accountId !== account.id || !paths.every(v => typeof v === 'string' && path.isAbsolute(v))
+        || typeof ot.model !== 'string' || !/^[\w.-]+\/[^\s\0]+$/.test(ot.model)) {
+      return { error: 'OpenCode 目标缺失、账号不匹配或配置不完整' };
+    }
+    // sessionId 在 expected 中固定路由指纹。真正的 ses_... 由接收端按发送人和房间分开保存。
+    return {
+      kind: 'opencode',
+      member: { kind: 'opencode', alias: account.nickname, label: account.nickname, target, sessionId: openCodeRouteId(ot) },
+      desc: 'OpenCode ' + mode + '（' + target + (pinned ? ' · 主人私聊跟随桌面会话' : ' · ' + ot.model) + '）',
+    };
+  }
   if (t.kind === 'antigravity') {
     const target = t.target || 'primary';
     const cfg = readAntigravityConfig();
@@ -145,7 +177,7 @@ export function resolveDeliveryTarget(account) {
       desc: 'Antigravity CLI 会话（antigravity.json target ' + target + ' · ' + (gt.model || '默认模型') + '）',
     };
   }
-  return { error: '不认识的 transport："' + t.kind + '"（目前支持 dsh / codex / qwen / antigravity）。' };
+  return { error: '不认识的 transport："' + t.kind + '"（目前支持 dsh / codex / qwen / antigravity / opencode）。' };
 }
 
 // 每个账号一个只有它自己的 dsh-collab 房间（room id = owner-to-<id>，名字「私聊」；

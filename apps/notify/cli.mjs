@@ -33,32 +33,54 @@ const DECISION_ZH = {
   none: '不投递',
 }
 const HELP = [
-  '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请 / review 待复核；目标：DSH 主会话 / Codex 线程 / Qwen / Antigravity 桥）',
+  '通知中心 notify —— AgentsFront（来源：task blocked / handoff 邀请 / review 待复核；目标：DSH 主会话 / Codex 线程 / Qwen / Antigravity / OpenCode 桥）',
   '',
   '用法：' + cli('notify <命令> [参数]'),
   '',
-  '  list [--json]             拉取我当前有效的待办（按已订阅来源：task blocked / handoff 邀请 / review 待复核）',
-  '                             读取即确认：把当前打开的唤醒标为已读，并确认已展示事项（已读≠处理完；不代替 handoff accept）',
-  '  show <wakeId> [--json]    看一次唤醒的详情（接收账号本人或主人；只读）',
-  '  sweep [--json]            手动补查一次（clock 每 15 秒也会跑）：清过期/更新打开唤醒/恢复明确未投递/空闲后补唤醒',
-  '  retry <wakeId> [--json]   手动重试一个明确失败的唤醒（仅接收账号本人或主人；锁内重查订阅/有效项/忙闲/冷却；不恢复暂停订阅）',
-  '  explain [--json]          只读诊断（仅本人）：task/handoff/review 各自订阅与有效/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却、',
-  '                             以及「若此刻 sweep 会不会尝试投递」的预测；不 sweep、不改 known/seen/wake、不入队、不调 CLI、不露原始报错',
-  '  stats [--days N] [--json] 只读统计（成员=本人；主人 --as owner=当前账号表无 kind 成员）：按账号/本地日统计尝试、重试、成功入队、失败分类、未知、已读、关闭、暂缓；',
-  '                             默认最近 7 天（1–90）；优先 state.metrics（原分类、自动评估暂缓计数），未标记 counted 的旧 history/旧写者事件补计，counted history 做下界核对（缺桶补回并标覆盖不全）；非法日期键只报 invalid-date，合计溢出夹值；无可用 metrics 回退全部 history；不写状态、不读私聊、不露原始报错',
+  '常规用法：',
+  '  list [--json]             拉取当前有效待办（读取即确认已读；已读≠处理完，不代替 handoff accept）',
+  '  show <wakeId> [--json]    看一次唤醒的详情（账号本人或主人；只读）',
+  '  sweep [--json]            手动补查一次（clock 每 15 秒也会跑）',
+  '  retry <wakeId> [--json]   手动重试明确失败的唤醒（本人或主人；锁内重查；不恢复暂停订阅）',
+  '  explain [--json]          只读诊断：订阅/有效项/忙闲/冷却，以及若此刻 sweep 会否尝试投递',
+  '  stats [--days N] [--json] 只读统计：按账号/本地日的尝试、成功入队、失败分类、未知、已读、关闭、暂缓',
   '',
-  '规则：默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff/review）；原应用（任务板/交接单/审查）管红点，notify 不新增未读；',
-  '写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；',
-  '自交接只留 handoff 红点、不唤醒不并入；快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；review 只提醒待复核（pending）且仍可见的问题，reviewId+seq 去重（重新提交产生新 seq）；',
-  '失败分类：明确欠费/硬额度/权限/参数/未知错误 → failed(manual)（优先于限流；通用 Access denied 不判欠费），等 notify retry；',
-  '仅可恢复的速率限制按 Retry-After/剩余冷却（等待字段先与 400/401/403 分类分离；仅完整数值+秒/ms 单位，非法/不支持回退 60s，超大值上限 1h），缺有效等待值至少退避 60s；',
-  '重试先锁内落盘 claimed+本次唯一 entryId/尝试时间/目标再入队（wakeId 稳定、retryCount 保留）；中断后只认本次 inbox 精确证据，无法确认→unknown 不重发；旧回执不串用；',
-  '明确未投递的临时故障退避 60s/5m/15m/30m + 抖动，重试 4 次后第 5 次失败转 manual；held/结果未知/回复送达失败不算未投递；',
-  'notify list 不改 handoff 未读游标、不接手；已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读；微信机器人不用。',
-  'notify list 遇到 claimed：当前 entryId 有 inbox 证据先恢复 enqueued 再标已读；无证据不标已读/不猜入队，保留 claimed+deliveryUncertain+pendingPull（最近展示快照）；sweep 先结算已展示标记（证据到→read；到期无证据→按已展示终结旧 wake，不自动重投 A），再合并新项；未决不覆盖旧 items。list 与 sweep 共用桥回执判定：已有有效“未投递”失败先记 failed（pending 且失败→displayed-delivery-failed、不标 read），不靠 read 绕过。',
-  'explain 是只读快照：不含尚未应用的桥回执及 claimed 恢复；pendingPull 未决时预测等待已有打开唤醒（实际 sweep 冻结旧 items，不预测更新/关闭）；--as 是现有本地账号选择（非身份鉴权）；不发消息、不写任何文件；预测只表示「按当前快照若 sweep 会尝试投递」，不等于实际已投递。',
-  'stats 是只读统计：优先 state.metrics（原分类；忙/冷却暂缓只在自动评估计，手动 retry 被拒不计），未标记的旧 history 补计；无 metrics 回退 history（每唤醒最多 50 条、最多 300 条唤醒；v0.4.0 前重试可能缺 claimed；旧 failed 按当前规则重建）；分类合计与总数不一致只标 *-sum-mismatch（不覆盖原分类）；按本地日桶、不承诺精确 as-of；读 accounts 账号表决定范围；--as 是本地账号选择，不是身份鉴权。',
-  '数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话、Codex 线程或 Qwen/Antigravity 桥（不写私聊记录）。',
+  '先记住：',
+  '  - 默认不唤醒（wake=false）；watch 按来源单独开启；原应用管红点，notify 不新增未读；微信机器人不用。',
+  '  - 同一账号跨来源最多一个打开唤醒；已入队或结果未知不自动重发；--as 是本地账号选择，不是身份鉴权。',
+  '  - 边界与细节（唤醒/去重、失败分类与重试、claimed/pendingPull、explain/stats 口径、数据）：',
+  '      ' + cli('notify help detail'),
+  '',
+  '数据：data/notify/state.json · 锁 data/notify/notify.lock',
+].join('\n')
+
+const HELP_DETAIL = [
+  '通知中心 notify · 边界与细节',
+  '',
+  '唤醒与去重：',
+  '  - 默认 wake=false（watch 按来源明确开启才允许唤醒；task --wake 不继承到 handoff/review）；原应用（任务板/交接单/审查）管红点，notify 不新增未读。',
+  '  - 写后立即评估；入队前重查订阅/有效项/忙闲；同一账号跨来源最多一个打开唤醒（合并，不重复叫醒）；自交接只留 handoff 红点、不唤醒不并入。',
+  '  - 快照冲突/过期不算有效项（红点仍按 handoff 规则）；handoff 过期红点自然消失；review 只提醒待复核（pending）且仍可见的问题，reviewId+seq 去重（重新提交产生新 seq）。',
+  '  - 已入队或结果未知不自动重发；忙闲缺失/过期=未知（不唤醒，等补查）；serve/status 只读。',
+  '',
+  '失败分类与重试：',
+  '  - 明确欠费/硬额度/权限/参数/未知错误 → failed(manual)（优先于限流；通用 Access denied 不判欠费），等 notify retry。',
+  '  - 仅可恢复的速率限制按 Retry-After/剩余冷却（等待字段先与 400/401/403 分类分离；仅完整数值+秒/ms 单位，非法/不支持回退 60s，超大值上限 1h），缺有效等待值至少退避 60s。',
+  '  - 明确未投递的临时故障退避 60s/5m/15m/30m + 抖动，重试 4 次后第 5 次失败转 manual；held/结果未知/回复送达失败不算未投递。',
+  '  - 重试先锁内落盘 claimed+本次唯一 entryId/尝试时间/目标再入队（wakeId 稳定、retryCount 保留）；中断后只认本次 inbox 精确证据，无法确认→unknown 不重发；旧回执不串用。',
+  '',
+  'list / sweep / claimed / pendingPull：',
+  '  - notify list 不改 handoff 未读游标、不接手；list 读取即确认：把当前打开的唤醒标为已读，并确认已展示事项（已读≠处理完；不代替 handoff accept）。',
+  '  - notify list 遇到 claimed：当前 entryId 有 inbox 证据先恢复 enqueued 再标已读；无证据不标已读/不猜入队，保留 claimed+deliveryUncertain+pendingPull（最近展示快照）；sweep 先结算已展示标记（证据到→read；到期无证据→按已展示终结旧 wake，不自动重投 A），再合并新项；未决不覆盖旧 items。',
+  '  - list 与 sweep 共用桥回执判定：已有有效“未投递”失败先记 failed（pending 且失败→displayed-delivery-failed、不标 read），不靠 read 绕过。',
+  '',
+  'explain / stats（只读）：',
+  '  - explain 是只读快照（readOnly=true、deliveryAttempted=false；仅本人）：包含 task/handoff/review 各自订阅与有效/待提醒数量、打开/最近唤醒与失败分类、忙闲/冷却，以及「若此刻 sweep 会不会尝试投递」的预测；不含尚未应用的桥回执及 claimed 恢复；pendingPull 未决时预测等待已有打开唤醒（实际 sweep 冻结旧 items，不预测更新/关闭）；--as 是现有本地账号选择（非身份鉴权）；不 sweep、不改 known/seen/wake、不发消息、不写任何文件、不调 CLI、不露原始报错；预测不等于实际已投递。',
+  '  - stats 是只读统计：成员=本人，主人 --as owner=当前账号表无 kind 成员；默认最近 7 天（1–90）；优先 state.metrics（原分类；忙/冷却暂缓只在自动评估计，手动 retry 被拒不计），未标记 counted 的旧 history/旧写者事件补计；无 metrics 回退 history（每唤醒最多 50 条、最多 300 条唤醒；v0.4.0 前重试可能缺 claimed；旧 failed 按当前规则重建）；非法日期键只报 invalid-date、合计溢出夹值、写侧溢出夹值、分类合计与总数不一致只标 *-sum-mismatch（不覆盖原分类）；按本地日桶、不承诺精确 as-of；读 accounts 账号表决定范围；不写状态、不读私聊、不露原始报错；--as 是本地账号选择，不是身份鉴权。',
+  '',
+  '数据与投递：',
+  '  - 数据 data/notify/state.json；锁 data/notify/notify.lock；唤醒经 dsh-collab inbox 投到账号的 DSH 主会话、Codex 线程或 Qwen/Antigravity/OpenCode 桥（不写私聊记录）。',
+  '  - OpenCode 通知仅单向送达，不能自动执行 notify list；收件人需自己运行 notify list 查看事项并确认已读（已读≠处理完）。',
 ].join('\n')
 
 const BOOL = new Set(['json', 'help'])
@@ -111,9 +133,10 @@ function itemLine(it) {
   return '  · [task] ' + it.taskId + ' · 阻塞：' + why + ' — ' + it.title + '（负责 ' + who + '；负责人可处理' + (it.blockedBy ? '；由 ' + it.blockedBy + ' 标记' : '') + '；' + localTime(it.blockedAt) + '）'
 }
 
-function cmdList(accounts, argv) {
+function cmdList(argv) {
   const opts = parseOpts(argv)
   if (opts.help) { console.log(HELP); return }
+  const accounts = loadAccounts()
   const caller = resolveCaller(accounts, opts)
   const out = L.notifyList({ actor: caller })
   if (opts.json) { console.log(JSON.stringify(out, null, 2)); return }
@@ -136,9 +159,10 @@ function cmdList(accounts, argv) {
   }
 }
 
-function cmdShow(accounts, argv) {
+function cmdShow(argv) {
   const opts = parseOpts(argv)
   if (opts.help) { console.log(HELP); return }
+  const accounts = loadAccounts()
   const caller = resolveCaller(accounts, opts, { allowOwner: true })
   const id = String(opts.pos[0] || '').trim()
   if (!id) fail('用法：' + cli('notify show <wakeId>'))
@@ -155,9 +179,10 @@ function cmdShow(accounts, argv) {
   console.log('  历史：' + (w.history || []).map((h) => h.action + (h.note ? '(' + h.note + ')' : '')).join(' → '))
 }
 
-function cmdSweep(accounts, argv) {
+function cmdSweep(argv) {
   const opts = parseOpts(argv)
   if (opts.help) { console.log(HELP); return }
+  const accounts = loadAccounts()
   resolveCaller(accounts, opts, { allowOwner: true })
   const out = L.sweepNotify()
   if (opts.json) { console.log(JSON.stringify(out, null, 2)); return }
@@ -171,9 +196,10 @@ function cmdSweep(accounts, argv) {
   }
 }
 
-function cmdRetry(accounts, argv) {
+function cmdRetry(argv) {
   const opts = parseOpts(argv)
   if (opts.help) { console.log(HELP); return }
+  const accounts = loadAccounts()
   const caller = resolveCaller(accounts, opts, { allowOwner: true })
   const id = String(opts.pos[0] || '').trim()
   if (!id) fail('用法：' + cli('notify retry <wakeId>'))
@@ -228,9 +254,10 @@ function explainReasonText(r) {
   return s
 }
 
-function cmdExplain(accounts, argv) {
+function cmdExplain(argv) {
   const opts = parseOpts(argv)
   if (opts.help) { console.log(HELP); return }
+  const accounts = loadAccounts()
   if (opts.pos.length) fail('用法：' + cli('notify explain [--json]'))
   const caller = resolveCaller(accounts, opts) // 仅成员账号本人；不给主人/机器人看别人
   const out = L.notifyExplain({ actor: caller })
@@ -284,9 +311,10 @@ function statsCountsText(c) {
   return s
 }
 
-function cmdStats(accounts, argv) {
+function cmdStats(argv) {
   const opts = parseOpts(argv, { singles: STATS_SINGLES })
   if (opts.help) { console.log(HELP); return }
+  const accounts = loadAccounts()
   if (opts.pos.length) fail('用法：' + cli('notify stats [--days 7] [--json]'))
   const caller = resolveCaller(accounts, opts, { allowOwner: true })
   let days = L.STATS_DEFAULT_DAYS
@@ -340,15 +368,14 @@ function cmdStats(accounts, argv) {
 
 const argv = process.argv.slice(2)
 const sub = argv[0]
-if (!sub || sub === 'help' || sub === '--help' || sub === '-h') { console.log(HELP); process.exit(0) }
-const accounts = loadAccounts()
+if (!sub || sub === 'help' || sub === '--help' || sub === '-h') { console.log(argv[1] === 'detail' ? HELP_DETAIL : HELP); process.exit(0) }
 const rest = argv.slice(1)
 try {
-  if (sub === 'list' || sub === 'ls') cmdList(accounts, rest)
-  else if (sub === 'show') cmdShow(accounts, rest)
-  else if (sub === 'sweep' || sub === 'tick') cmdSweep(accounts, rest)
-  else if (sub === 'retry') cmdRetry(accounts, rest)
-  else if (sub === 'explain') cmdExplain(accounts, rest)
-  else if (sub === 'stats') cmdStats(accounts, rest)
+  if (sub === 'list' || sub === 'ls') cmdList(rest)
+  else if (sub === 'show') cmdShow(rest)
+  else if (sub === 'sweep' || sub === 'tick') cmdSweep(rest)
+  else if (sub === 'retry') cmdRetry(rest)
+  else if (sub === 'explain') cmdExplain(rest)
+  else if (sub === 'stats') cmdStats(rest)
   else fail('不认识的 notify 子命令：' + sub + '\n用 ' + cli('notify help') + ' 看用法。')
 } catch (e) { fail(e && e.message ? e.message : String(e)) }

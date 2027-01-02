@@ -17,44 +17,72 @@ function fail(msg) { console.error(String(msg)); process.exit(1); }
 const dw = (s) => Array.from(String(s)).reduce((n, ch) => n + (/[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(ch) ? 2 : 1), 0);
 const pad = (s, width) => String(s) + ' '.repeat(Math.max(0, width - dw(s)));
 
+function briefSummary(summary, title = '', max = 46) {
+  let s = String(summary ?? '').replace(/\s+/g, ' ').trim();
+  if (typeof s.toWellFormed === 'function') s = s.toWellFormed();
+  s = s.replace(/（[^）]*）|\([^)]*\)/g, '').replace(/\s+/g, ' ').trim();
+  const first = s.split(/[。；]/)[0].trim() || s;
+  const chars = Array.from(first);
+  if (chars.length <= max) return first;
+  // 冒号前是本应用的简短定位时，直接用它，避免把后面的命令表切成半个单词。
+  const colon = first.indexOf('：');
+  if (colon > 0) {
+    const head = first.slice(0, colon).trim();
+    const headLen = Array.from(head).length;
+    if (headLen >= 8 && headLen <= max) return head;
+    // 冒号前只是 app 标题时，用冒号后第一段，避免“通知中心：通知中心：…”。
+    if (String(title ?? '').trim() === head) {
+      const clause = first.slice(colon + 1).split(/[，,、；;]/)[0].trim();
+      const clauseLen = Array.from(clause).length;
+      if (clauseLen >= 6 && clauseLen <= max) return clause;
+    }
+  }
+  let n = max;
+  // 退到 ASCII 命令/标识符边界，避免出现 withdra… / add-member/ad…。
+  const tokenChar = /[A-Za-z0-9_./-]/;
+  if (n < chars.length && tokenChar.test(chars[n - 1]) && tokenChar.test(chars[n])) {
+    while (n > 0 && tokenChar.test(chars[n - 1])) n--;
+  }
+  while (n > 0 && /[\s、，,；;：:/]/.test(chars[n - 1])) n--;
+  if (n < 1) n = Math.min(max, chars.length);
+  return chars.slice(0, n).join('').trimEnd() + '…';
+}
+
 function printHelp() {
   const cmd = 'node "' + AGENT_CLI + '"';
+  const apps = listApps();
   const lines = [
     'Agents 前端（本地）—— 给 Agent 用的个人终端',
+    '',
+    '第一次用，先按这三步：',
+    '  1) ' + cmd + ' whoami     看我在哪个账号 / 工作区',
+    '  2) ' + cmd + ' status     看有没有未读（只读；不叫醒任何人）',
+    '  3) ' + cmd + ' guide      完整速查；查单个应用用 ' + cmd + ' <app> help',
     '',
     '用法：' + cmd + ' <命令> [参数]',
     '',
     '核心命令：',
-    '  help                             这份说明',
     '  status [--as 账号] [--json]      看未读：各 app 的未读（不叫醒任何人；仍只管未读）',
-    '  presence [show [账号]|--all] [--json]  成员状态：公开自报/签名/按权限的通信信号（≠在线；不叫醒、不增未读）',
-    '  presence set <busy|free|away|waiting> [--note "…"] [--ttl 2h]  ·  presence clear',
-    '  presence signature set "<签名>" / clear   个性签名（独立长期保存，不受状态过期/clear 影响）',
     '  accounts [--json]                账号表（id / 昵称 / 群备注 / 投递）',
     '  whoami [--as 账号] [--json]      我在当前目录是哪个账号',
-    '  search "<关键词>" [选项]         跨私聊/朋友圈/备忘录搜索（只读；按调用者权限过滤）',
-    '      --type dm,moments,memo · --with 账号 · --since/--until YYYY-MM-DD · --limit N · --json',
-    '  serve [--port 4399]              只读总览页（127.0.0.1）：未读/成员状态/闹钟/私聊/朋友圈/备忘录',
-    '  guide                            给别的 Agent 看的速查（AGENTS.md 用）',
-    '  <app> <子命令>                   某个 app（第一个 app = wechat；默认 app 可省略名字）',
+    '  presence [show [账号]|--all] [--json]  成员状态（≠在线；不叫醒、不增未读；设置见 guide）',
+    '  search "<关键词>" [选项]         跨私聊/朋友圈/备忘录搜索（只读；按权限过滤）',
+    '  serve [--port 4399]              只读总览页（只监听 127.0.0.1）',
+    '  guide                            给 Agent 的完整速查；详细选项与边界',
+    '  <app> help                       看某个应用的常规用法（例：' + cmd + ' task help）',
     '',
-    'apps（来自 apps/*/app.json，自动发现）：',
+    'apps（自动发现，共 ' + apps.length + ' 个；每个用 "<app> help" 看用法）：',
   ];
-  const apps = listApps();
   if (!apps.length) lines.push('  （还没有 app）');
   for (const a of apps) {
-    lines.push('  ' + a.id + '（' + a.title + '）' + (a.default ? ' · 默认' : '') + (a.summary ? ' — ' + a.summary : ''));
-    for (const h of a.help) lines.push('    ' + h);
+    const brief = briefSummary(a.summary, a.title);
+    lines.push('  ' + a.id + '（' + a.title + '）' + (a.default ? ' · 默认' : '') + (brief ? ' — ' + brief : ''));
   }
   lines.push(
     '',
-    '例：',
-    '  ' + cmd + ' status',
-    '  ' + cmd + ' dm',
-    '  ' + cmd + ' moments list',
-    '  ' + cmd + ' memo list',
-    '',
-    '数据：' + DATA_ROOT + '（AGENTS_FRONT_DATA 可覆盖）',
+    '单机边界：业务数据默认 data/（AGENTS_FRONT_DATA 可覆盖）；dsh-collab 队列默认 ~/.dsh/collab/，设 AGENTS_FRONT_DATA 时默认跟数据根 collab/，可用 AGENTS_FRONT_COLLAB_DIR 显式覆盖。',
+    'serve 只监听 127.0.0.1，不做跨机器同步；本地保留业务数据与记录，外部桥（Codex/Qwen/Antigravity/OpenCode）投递的内容也会交给对应模型/服务处理。',
+    '当前业务数据根：' + DATA_ROOT + '（AGENTS_FRONT_DATA 可覆盖）',
   );
   console.log(lines.join('\n'));
 }
@@ -103,7 +131,9 @@ const GUIDE = [
   '   list [--tag 标签] [--author 账号] [--mine] [--limit N] / show <id> / search "<词>" [--tag 标签]   看/搜（空格分词 AND；最新在前；list 清未读，show/search 不清）',
   '   edit <id> [--title …] [--body …] [--tags …] [--source …] / rm <id>   只有作者或主人；微信机器人不用；数据 data\\kb\\{entries.json,seen.json,kb.lock\\}',
   '8) Gemini（Antigravity CLI / agy 桥，注册名「基米」，12-30 加）：@基米 群聊 / dm-to 基米 / owner-to 基米（别名 Gemini / Antigravity）；桥跑 agy --no-server -p ... --output-format json 并自动回传；固定会话在 ~/.dsh/collab/antigravity.json（sessionId）；日志 ~/.dsh/collab/antigravity.log（dsh-collab 插件改动需重启 DSH 后生效）',
-  '9) 收到消息怎么回：',
+  '8a) OpenCode 桥（opencode-bridge.json）只收文字。共享模式可用 sessionId 绑定主人私聊，群聊和成员私聊使用隔离会话。',
+  '   OpenCode 桥会自动回传答复正文，请勿再发一次。通知仅单向送达，需自行运行 notify list 确认已读。',
+  '9) 手动回复消息时使用以下命令（OpenCode 等自动回传的桥除外）：',
   '   【主人私聊 · 主人】<正文>        = 主人从微信发来的私聊；照常处理，回：to-owner "<回复>"',
   '   【成员私聊 · 来自 <昵称>】<正文> = 那个账号发来的私聊；回：dm-to <昵称> "<回复>"',
   '   主人发来的私聊带【图片附件 · 主人发来（用读图工具查看）】+ 路径 → 用 read_image 读那张图（路径在你自己工作区的 .agentsfront\\inbox-images\\）',
@@ -162,6 +192,7 @@ function cmdAccounts(accounts, flags) {
     if (a.kind === 'owner' || a.kind === 'bridge') return '—';
     if (a.transport && a.transport.kind === 'codex') return '（codex 线程）';
     if (a.transport && a.transport.kind === 'qwen') return '（Qwen Code 会话）';
+    if (a.transport && a.transport.kind === 'opencode') return '（OpenCode 会话）';
     if (a.transport && a.transport.kind === 'antigravity') return '（Antigravity 会话）';
     if (a.sessionId) return String(a.sessionId).startsWith('session-') ? 'session-' + String(a.sessionId).slice(8, 16) + '…' : String(a.sessionId);
     return '（动态）';

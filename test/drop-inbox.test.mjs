@@ -64,7 +64,9 @@ test('drop inbox：列出工作区收件箱附件（数量/大小/最老最新�
     assert.match(help.out, /inbox \[--json\]/)
     assert.match(help.out, /clean \[--older-than 30d\]/)
     const coreHelp = spawnSync(process.execPath, [AGENT, 'help'], { env: env.env, encoding: 'utf8' })
-    assert.match(coreHelp.stdout, /inbox \[--json\]/)
+    assert.match(coreHelp.stdout, /drop（文件中转站）/)
+    assert.match(coreHelp.stdout, /<app> help/)
+    assert.doesNotMatch(coreHelp.stdout, /inbox \[--json\]/)
 
     const r = env.runJson(['inbox', '--as', 'aheng'])
     assert.equal(r.code, 0, r.out)

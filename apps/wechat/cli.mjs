@@ -595,6 +595,7 @@ async function cmdOwnerTo(accounts, flags, pos) {
   const route = resolveDeliveryTarget(target);
   if (route.error) fail(route.error);
   const roomId = OWNER_TO_ROOM_PREFIX + target.id;
+  if (route.kind === 'opencode' && (images.length || files.length)) fail('当前 OpenCode 桥仅支持文字，未发送附件。');
   const suffix = '（回主人：node "' + CLI + '" to-owner --as ' + target.id + ' "<你的回复>"。这是主人从微信发来的私聊，不是群聊——不要用 collab.mjs say；外面/下面那段群聊说明对这条不适用。）';
   const at = new Date().toISOString();
   const { file: dmFile, msgs } = readDm(target.id);
@@ -603,7 +604,7 @@ async function cmdOwnerTo(accounts, flags, pos) {
     let outText = '@' + target.nickname + ' 【主人私聊 · 主人】' + text;
     if (paths.length) outText += '\n【图片附件 · 主人发来（用读图工具查看）】\n' + paths.join('\n');
     if (fpaths && fpaths.length) outText += '\n【文件附件 · 主人发来（用文件/终端工具读取）】\n' + fpaths.join('\n');
-    return outText + '\n\n' + suffix;
+    return route.kind === 'opencode' ? outText : outText + '\n\n' + suffix;
   };
   if (flags.dryRun) {
     const destDesc = target.workspace ? path.join(target.workspace, '.agentsfront', 'inbox-images') : '(目标账号没有工作区，真跑会失败)';
@@ -686,7 +687,7 @@ async function cmdDmTo(accounts, flags, pos) {
   const at = new Date().toISOString();
   const record = { seq, from: sender.id, fromName: sender.nickname, to: target.id, toName: target.nickname, text, at };
   const hint = '（这是 ' + sender.nickname + ' 发给你的私聊，不是主人、也不是群聊；外层「群聊 · 私聊」是 dsh-collab 的投递壳。回 ' + sender.nickname + '：node "' + CLI + '" dm-to ' + sender.nickname + ' --as ' + target.id + ' "<你的回复>"；不要用 collab.mjs say，那是群聊。）';
-  const inboxText = '@' + target.nickname + ' 【成员私聊 · 来自 ' + sender.nickname + '】' + text + '\n\n' + hint;
+  const inboxText = '@' + target.nickname + ' 【成员私聊 · 来自 ' + sender.nickname + '】' + text + (route.kind === 'opencode' ? '' : '\n\n' + hint);
   const entry = {
     id: 'dm-' + sender.id + '-' + target.id + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
     room: roomId,
