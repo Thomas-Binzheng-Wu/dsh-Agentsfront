@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.8.0 — 2027-01-02
+
+### OpenCode 桥、帮助分层与边界说明
+
+- **联合发布**：OpenCode 桥需同时升级 [dsh-collab](https://github.com/Thomas-Binzheng-Wu/dsh-collab) 到 **v0.3.0**；本仓库负责客户端解析/入队、通知/忙闲/群成员接线，实际点名、调用和回传由 dsh-collab 的 OpenCode 桥完成。
+- 新增 `transport.kind=opencode`：读取 `~/.dsh/collab/opencode-bridge.json`，校验桥启用、目标 `accountId`、共享/独立模式、绑定会话格式与唯一性、必要绝对路径和模型；用路由指纹作为 `expected`，换绑后旧消息不会进入新目标。支持共享（绑定桌面会话）和独立 CLI 模式；本版仅发送文字，附件直接拒绝；OpenCode 私聊不附带回传脚本（由桥自动回传）。
+- `notify` / `watch` / `presence` / `accounts` 接入 OpenCode：按 `bridge:opencode:<target>` 判断忙闲，通知可投 OpenCode 目标。OpenCode 通知**仅单向送达**，不能自动执行 `notify list`；收件人需自行运行并确认已读（已读≠处理完）。
+- 帮助分层：主 help 精简为“先按这三步（whoami → status → guide）+ 核心命令 + 应用一行索引”，应用详情走 `<app> help`；`notify help` 与 `notify help detail` 分层；空数据根（无 `accounts.json`）下合法子命令 `--help/-h` 也可用；主 help 增加“不含子命令详情”的反向断言和空库回归。单机边界按 `core/transport.mjs` 的真实路径优先级写明；主索引摘要不再截出半个英文命令词。
+- README / GUIDE 补充 OpenCode 2.7 配置、共享与独立模式、自动回传、工具提示边界、通知单向说明；README 明确完整使用 OpenCode 桥需同时升级 dsh-collab v0.3.0。
+- 测试：当前 **160 项**（新增 `test/opencode.test.mjs` 3 项、`watch-notify` 空数据根帮助回归，共 48 项）；隔离数据根，不触真实队列。
+
 ## v0.7.0 — 2027-01-02
 
 - 新增 `vote`，支持名单单选、并发防重、待投提示和到期公开计票。
